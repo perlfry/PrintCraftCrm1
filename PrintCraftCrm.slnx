@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="PrintCraft.api/PrintCraft.api.csproj" />
+  <Project Path="PrintCraft.domain/PrintCraft.domain.csproj" />
+  <Project Path="PrintCraft.infrastructure/PrintCraft.infrastructure.csproj" />
+  <Project Path="PrintCraftCrm/PrintCraftCrm.csproj" />
+</Solution>
