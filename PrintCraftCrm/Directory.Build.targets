@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'PrintCraftCrm'">
+	<Compile Include="$(MSBuildProjectDirectory)\Forms\RoleWorkspaceForm.cs" />
+  </ItemGroup>
+</Project>

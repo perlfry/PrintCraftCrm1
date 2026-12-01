@@ -3,27 +3,33 @@ using PrintCraft.domain.entities;
 using PrintCraft.infrastructure.data;
 
 var builder = WebApplication.CreateBuilder(args);
+var configuredMasterConnection = builder.Configuration.GetConnectionString("PrintCraft_local");
+var masterConnectionString = DatabaseBootstrapper.BuildMasterConnectionString(configuredMasterConnection);
 
-builder.Services.AddDbContext<MasterCrmDbContext>(options => options.UseSqlServer(builder.Configuration.GetConnectionString("MasterCrm")));
+DatabaseBootstrapper.EnsureDatabaseAndSeed(masterConnectionString);
 
-// Add services to the container.
+builder.Services.AddDbContext<MasterCrmDbContext>(options => options.UseSqlServer(masterConnectionString));
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddDbContext<TenantCrmDbContext>((services, options) =>
+{
+    var context = services.GetRequiredService<IHttpContextAccessor>().HttpContext;
+    var companyHeader = context?.Request.Headers["X-Company-Id"].FirstOrDefault();
+    var companyId = string.IsNullOrWhiteSpace(companyHeader) ? DatabaseBootstrapper.DefaultCompanyId : int.Parse(companyHeader);
+    options.UseSqlServer(DatabaseBootstrapper.ResolveTenantConnectionString(masterConnectionString, companyId));
+});
 
 builder.Services.AddControllers();
-// Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
-// Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
 
 app.UseHttpsRedirection();
-
 app.UseAuthorization();
-
 app.MapControllers();
 
 app.MapPost("/companies", async (Company company, MasterCrmDbContext db) =>

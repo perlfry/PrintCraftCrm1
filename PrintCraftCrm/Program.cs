@@ -18,15 +18,22 @@ namespace PrintCraftCrm
             try
             {
                 FrontDeskRepository.EnsureDatabaseAndSeed();
-                try
+                var cloudSync = new CloudSyncService();
+                if (cloudSync.ConfigureIfNeeded(null))
                 {
-                    new CloudSyncService().SyncFromLocal();
-                }
-                catch (Exception syncException)
-                {
-                    var errorPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CloudSyncError.log");
-                    System.IO.File.WriteAllText(errorPath, syncException.ToString());
-                    MessageBox.Show(syncException.Message, "Cloud synchronization warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    try
+                    {
+                        cloudSync.StartPeriodicBackup();
+                        var synchronizedRows = cloudSync.SyncFromLocal();
+                        MessageBox.Show("Cloud backup is connected. " + synchronizedRows.ToString() + " local records were backed up. Automatic backups run every minute while the app is open.", "Cloud backup ready", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                    catch (Exception syncException)
+                    {
+                        var errorPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PrintCraftCrm", "CloudBackupError.log");
+                        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(errorPath));
+                        System.IO.File.WriteAllText(errorPath, syncException.ToString());
+                        MessageBox.Show("The local CRM is ready, but cloud backup did not complete. The error was saved to " + errorPath + "\r\n\r\n" + syncException.Message, "Cloud backup warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
                 }
                 Application.Run(new LoginForm());
             }
