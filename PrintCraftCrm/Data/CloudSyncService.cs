@@ -1,7 +1,9 @@
 using System;
 using System.ComponentModel;
+using System.Collections.Generic;
 using System.Data;
 using System.Data.SqlClient;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -12,6 +14,17 @@ using System.Windows.Forms;
 
 namespace PrintCraftCrm.Data
 {
+    public sealed class CloudTargetProbe
+    {
+        public string Target { get; set; }
+        public bool IsConfigured { get; set; }
+        public bool IsReachable { get; set; }
+        public string Health { get; set; }
+        public int? LatencyMs { get; set; }
+        public DateTime? LastChecked { get; set; }
+        public string Diagnostic { get; set; }
+    }
+
     public sealed class CloudSyncService
     {
         private const string MasterServer = "db82243.public.databaseasp.net,1433";
@@ -33,12 +46,14 @@ namespace PrintCraftCrm.Data
             new TableSpec("StaffUsers", "StaffUserId"),
             new TableSpec("Clients", "ClientId"),
             new TableSpec("Materials", "MaterialId"),
+            new TableSpec("MaterialStockBatches", "BatchId"),
             new TableSpec("Promos", "PromoId"),
             new TableSpec("ServiceCatalog", "ServiceId"),
             new TableSpec("ClientTiers", "TierId"),
             new TableSpec("LoyaltyTiers", "LoyaltyTierId"),
             new TableSpec("Enquiries", "EnquiryId"),
             new TableSpec("PrintOrders", "PrintOrderId"),
+            new TableSpec("MaterialOrderConsumptions", "PrintOrderId"),
             new TableSpec("PaymentTransactions", "PaymentTransactionId"),
             new TableSpec("Payments", "PaymentId"),
             new TableSpec("MaterialMovements", "MaterialMovementId"),
@@ -51,6 +66,7 @@ namespace PrintCraftCrm.Data
             new TableSpec("TransactionOverrideRequests", "OverrideRequestId"),
             new TableSpec("BiRetentionActions", "ActionId"),
             new TableSpec("Subscriptions", "SubscriptionId"),
+            new TableSpec("SubscriptionPlans", "PlanId"),
             new TableSpec("PlatformPolicies", "PolicyId"),
             new TableSpec("AuditLogs", "LogId")
         };
@@ -70,6 +86,54 @@ namespace PrintCraftCrm.Data
                 MessageBox.Show("Cloud backup settings could not be loaded from " + AppSettingsPath + ". Local CRM will continue without cloud backup.\r\n\r\n" + exception.Message, "Cloud backup configuration", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
+        }
+
+        public List<CloudTargetProbe> ProbeCloudTargets()
+        {
+            var settings = LoadSettings();
+            if (settings == null)
+            {
+                return new List<CloudTargetProbe>
+                {
+                    new CloudTargetProbe { Target = "Cloud master backup", Health = "Not configured", Diagnostic = "Cloud backup settings are missing." },
+                    new CloudTargetProbe { Target = "Cloud tenant backup", Health = "Not configured", Diagnostic = "Cloud backup settings are missing." }
+                };
+            }
+
+            return new List<CloudTargetProbe>
+            {
+                ProbeCloudTarget("Cloud master backup", settings.MasterConnectionString),
+                ProbeCloudTarget("Cloud tenant backup", settings.TenantConnectionString)
+            };
+        }
+
+        private static CloudTargetProbe ProbeCloudTarget(string target, string connectionString)
+        {
+            var probe = new CloudTargetProbe { Target = target, IsConfigured = true, Health = "Unreachable" };
+            var stopwatch = Stopwatch.StartNew();
+            try
+            {
+                var builder = new SqlConnectionStringBuilder(connectionString) { ConnectTimeout = 5 };
+                using (var connection = new SqlConnection(builder.ConnectionString))
+                {
+                    connection.Open();
+                    using (var command = new SqlCommand("SELECT DB_NAME()", connection))
+                        command.ExecuteScalar();
+                }
+                probe.IsReachable = true;
+                probe.Health = "Healthy";
+            }
+            catch (SqlException exception)
+            {
+                probe.Diagnostic = "SQL " + exception.Number.ToString(System.Globalization.CultureInfo.InvariantCulture) + ": " + exception.Message;
+            }
+            finally
+            {
+                stopwatch.Stop();
+                probe.LatencyMs = (int)Math.Min(int.MaxValue, stopwatch.ElapsedMilliseconds);
+                probe.LastChecked = DateTime.UtcNow;
+            }
+            return probe;
         }
 
         public int SyncFromLocal()
@@ -96,7 +160,7 @@ namespace PrintCraftCrm.Data
 
             try
             {
-                rows += SyncDatabase(FrontDeskRepository.ConnectionString, settings.TenantConnectionString, TenantTables, TenantSchema);
+                rows += SyncDatabase(DbConnectionFactory.CreateConnectionForTenant("tenantA_local").ConnectionString, settings.TenantConnectionString, TenantTables, TenantSchema);
             }
             catch (Exception tenantError)
             {
@@ -144,6 +208,15 @@ namespace PrintCraftCrm.Data
                 {
                     string statement = FrontDeskRepository.PrepareDynamicDdl(schemaStatement.Replace("PrintCraftBackup.", "dbo."));
                     using (var command = new SqlCommand(statement, cloud))
+                    {
+                        command.CommandTimeout = 60;
+                        command.ExecuteNonQuery();
+                    }
+                }
+
+                if (ReferenceEquals(tables, TenantTables))
+                {
+                    using (var command = new SqlCommand("IF OBJECT_ID(N'dbo.SubscriptionPlans',N'U') IS NULL CREATE TABLE dbo.SubscriptionPlans(PlanId INT NOT NULL CONSTRAINT PK_CloudSubscriptionPlans PRIMARY KEY,PlanTier NVARCHAR(40) NOT NULL,MonthlyPrice DECIMAL(12,2) NULL,SeatLimit INT NULL,Description NVARCHAR(250) NULL,IsActive BIT NULL); IF COL_LENGTH(N'dbo.Users',N'RequireTwoFactor') IS NULL ALTER TABLE dbo.Users ADD RequireTwoFactor BIT NULL; IF COL_LENGTH(N'dbo.Subscriptions',N'BillingCycle') IS NULL ALTER TABLE dbo.Subscriptions ADD BillingCycle NVARCHAR(20) NULL; IF COL_LENGTH(N'dbo.Subscriptions',N'SeatLimit') IS NULL ALTER TABLE dbo.Subscriptions ADD SeatLimit INT NULL;", cloud))
                     {
                         command.CommandTimeout = 60;
                         command.ExecuteNonQuery();
@@ -229,8 +302,15 @@ namespace PrintCraftCrm.Data
 
         private static void UpsertTable(SqlConnection connection, SqlTransaction transaction, TableSpec table, DataTable data)
         {
+            EnsureCloudColumns(connection, transaction, table, data);
             var stagingName = "#PrintCraftBackup_" + table.Name;
-            using (var create = new SqlCommand("SELECT TOP (0) * INTO " + stagingName + " FROM dbo.[" + table.Name + "];", connection, transaction))
+            var stagingColumns = new StringBuilder();
+            foreach (DataColumn column in data.Columns)
+            {
+                if (stagingColumns.Length > 0) stagingColumns.Append(",");
+                stagingColumns.Append(QuoteIdentifier(column.ColumnName));
+            }
+            using (var create = new SqlCommand("SELECT TOP (0) " + stagingColumns + " INTO " + stagingName + " FROM dbo." + QuoteIdentifier(table.Name) + ";", connection, transaction))
             {
                 create.CommandTimeout = 60;
                 create.ExecuteNonQuery();
@@ -274,6 +354,47 @@ namespace PrintCraftCrm.Data
                 command.CommandTimeout = 120;
                 command.ExecuteNonQuery();
             }
+        }
+
+        private static void EnsureCloudColumns(SqlConnection connection, SqlTransaction transaction, TableSpec table, DataTable data)
+        {
+            var destinationColumns = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var command = new SqlCommand("SELECT c.name FROM sys.columns c WHERE c.object_id=OBJECT_ID(@TableName)", connection, transaction))
+            {
+                command.Parameters.Add("@TableName", SqlDbType.NVarChar, 261).Value = "dbo." + table.Name;
+                using (var reader = command.ExecuteReader())
+                    while (reader.Read()) destinationColumns.Add(reader.GetString(0));
+            }
+
+            foreach (DataColumn column in data.Columns)
+            {
+                if (destinationColumns.Contains(column.ColumnName)) continue;
+                if (string.Equals(column.ColumnName, table.Key, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("The cloud table '" + table.Name + "' is missing its key column '" + table.Key + "'.");
+
+                var sqlType = SqlTypeFor(column.DataType);
+                var statement = "ALTER TABLE dbo." + QuoteIdentifier(table.Name) + " ADD " + QuoteIdentifier(column.ColumnName) + " " + sqlType + " NULL;";
+                using (var alter = new SqlCommand(statement, connection, transaction)) alter.ExecuteNonQuery();
+            }
+        }
+
+        private static string SqlTypeFor(Type type)
+        {
+            if (type == typeof(string)) return "NVARCHAR(MAX)";
+            if (type == typeof(bool)) return "BIT";
+            if (type == typeof(byte)) return "TINYINT";
+            if (type == typeof(short)) return "SMALLINT";
+            if (type == typeof(int)) return "INT";
+            if (type == typeof(long)) return "BIGINT";
+            if (type == typeof(decimal)) return "DECIMAL(38,18)";
+            if (type == typeof(float)) return "REAL";
+            if (type == typeof(double)) return "FLOAT";
+            if (type == typeof(DateTime)) return "DATETIME2";
+            if (type == typeof(Guid)) return "UNIQUEIDENTIFIER";
+            if (type == typeof(byte[])) return "VARBINARY(MAX)";
+            if (type == typeof(TimeSpan)) return "TIME";
+            if (type == typeof(DateTimeOffset)) return "DATETIMEOFFSET";
+            throw new InvalidOperationException("Cloud sync does not support column type '" + type.FullName + "'.");
         }
 
         private static bool IsIdentityColumn(SqlConnection connection, SqlTransaction transaction, TableSpec table)
@@ -444,12 +565,14 @@ namespace PrintCraftCrm.Data
             "IF OBJECT_ID(N'PrintCraftBackup.Users',N'U') IS NULL CREATE TABLE PrintCraftBackup.Users (UserId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudUsers PRIMARY KEY,Username NVARCHAR(80) NOT NULL,PasswordHash NVARCHAR(255) NOT NULL,FullName NVARCHAR(120) NOT NULL,BranchId INT NULL,Role NVARCHAR(30) NOT NULL,IsActive BIT NOT NULL CONSTRAINT DF_CloudUsers_IsActive DEFAULT (1),CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudUsers_CreatedAt DEFAULT GETDATE(),EmailAddress NVARCHAR(150) NULL);",
             "IF COL_LENGTH(N'PrintCraftBackup.Users',N'EmailAddress') IS NULL ALTER TABLE PrintCraftBackup.Users ADD EmailAddress NVARCHAR(150) NULL; IF COL_LENGTH(N'PrintCraftBackup.Users',N'BranchId') IS NULL ALTER TABLE PrintCraftBackup.Users ADD BranchId INT NULL; IF COL_LENGTH(N'PrintCraftBackup.Users',N'Role') IS NULL ALTER TABLE PrintCraftBackup.Users ADD Role NVARCHAR(30) NOT NULL CONSTRAINT DF_CloudUsers_Role_Migration DEFAULT N'Front Desk' WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.Users',N'IsActive') IS NULL ALTER TABLE PrintCraftBackup.Users ADD IsActive BIT NOT NULL CONSTRAINT DF_CloudUsers_IsActive_Migration DEFAULT (1) WITH VALUES;",
             "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_Users_Username' AND object_id=OBJECT_ID(N'PrintCraftBackup.Users')) CREATE UNIQUE INDEX UX_Users_Username ON PrintCraftBackup.Users(Username); IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name=N'FK_Users_Branches') ALTER TABLE PrintCraftBackup.Users ADD CONSTRAINT FK_Users_Branches FOREIGN KEY (BranchId) REFERENCES PrintCraftBackup.Branches(BranchId);",
-            "IF OBJECT_ID(N'PrintCraftBackup.StaffUsers',N'U') IS NULL CREATE TABLE PrintCraftBackup.StaffUsers (StaffUserId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudStaffUsers PRIMARY KEY,Username NVARCHAR(50) NOT NULL,PasswordHash NVARCHAR(255) NOT NULL,FirstName NVARCHAR(80) NOT NULL,MiddleName NVARCHAR(80) NULL,LastName NVARCHAR(80) NOT NULL,RoleName NVARCHAR(50) NOT NULL,IsActive BIT NOT NULL,CreatedAt DATETIME2 NOT NULL); IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_StaffUsers_Username' AND object_id=OBJECT_ID(N'PrintCraftBackup.StaffUsers')) CREATE UNIQUE INDEX UX_StaffUsers_Username ON PrintCraftBackup.StaffUsers(Username);",
+            "IF OBJECT_ID(N'PrintCraftBackup.StaffUsers',N'U') IS NULL CREATE TABLE PrintCraftBackup.StaffUsers (StaffUserId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudStaffUsers PRIMARY KEY,Username NVARCHAR(50) NOT NULL,PasswordHash NVARCHAR(255) NOT NULL,FirstName NVARCHAR(80) NOT NULL,MiddleName NVARCHAR(80) NULL,LastName NVARCHAR(80) NOT NULL,RoleName NVARCHAR(50) NOT NULL,IsActive BIT NOT NULL,IsArchived BIT NOT NULL CONSTRAINT DF_CloudStaffUsers_IsArchived DEFAULT (0),IsOnShift BIT NOT NULL CONSTRAINT DF_CloudStaffUsers_IsOnShift DEFAULT (0),CreatedAt DATETIME2 NOT NULL); IF COL_LENGTH(N'PrintCraftBackup.StaffUsers',N'IsArchived') IS NULL ALTER TABLE PrintCraftBackup.StaffUsers ADD IsArchived BIT NOT NULL CONSTRAINT DF_CloudStaffUsers_IsArchived_Migration DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.StaffUsers',N'IsOnShift') IS NULL ALTER TABLE PrintCraftBackup.StaffUsers ADD IsOnShift BIT NOT NULL CONSTRAINT DF_CloudStaffUsers_IsOnShift_Migration DEFAULT (0) WITH VALUES; IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_StaffUsers_Username' AND object_id=OBJECT_ID(N'PrintCraftBackup.StaffUsers')) CREATE UNIQUE INDEX UX_StaffUsers_Username ON PrintCraftBackup.StaffUsers(Username);",
             "IF OBJECT_ID(N'dbo.Clients',N'U') IS NULL CREATE TABLE dbo.Clients (ClientId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudClients PRIMARY KEY,ClientCode NVARCHAR(50) NOT NULL,FirstName NVARCHAR(80) NOT NULL,MiddleName NVARCHAR(80) NULL,LastName NVARCHAR(80) NOT NULL,CompanyName NVARCHAR(150) NULL,ContactNumber NVARCHAR(50) NULL,EmailAddress NVARCHAR(150) NULL,Address NVARCHAR(300) NULL,LoyaltyPoints INT NOT NULL,IsActive BIT NOT NULL,CreatedAt DATETIME2 NOT NULL); IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_Clients_ClientCode' AND object_id=OBJECT_ID(N'dbo.Clients')) CREATE UNIQUE INDEX UX_Clients_ClientCode ON dbo.Clients(ClientCode);",
-            "IF OBJECT_ID(N'dbo.Materials',N'U') IS NULL CREATE TABLE dbo.Materials (MaterialId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudMaterials PRIMARY KEY,MaterialCode NVARCHAR(50) NOT NULL,MaterialName NVARCHAR(120) NOT NULL,Category NVARCHAR(80) NOT NULL,UnitOfMeasure NVARCHAR(30) NOT NULL,UnitCost DECIMAL(18,2) NOT NULL,QuantityOnHand DECIMAL(18,2) NOT NULL,ReorderLevel DECIMAL(18,2) NOT NULL,IsActive BIT NOT NULL,LastUpdatedAt DATETIME2 NOT NULL,BranchId INT NULL,CurrentStock DECIMAL(10,2) NOT NULL CONSTRAINT DF_CloudMaterials_CurrentStock DEFAULT (0),Unit NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudMaterials_Unit DEFAULT (N''),SupplierId INT NULL); IF COL_LENGTH(N'dbo.Materials',N'BranchId') IS NULL ALTER TABLE dbo.Materials ADD BranchId INT NULL; IF COL_LENGTH(N'dbo.Materials',N'CurrentStock') IS NULL ALTER TABLE dbo.Materials ADD CurrentStock DECIMAL(10,2) NOT NULL CONSTRAINT DF_CloudMaterials_CurrentStock_Migration DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'dbo.Materials',N'Unit') IS NULL ALTER TABLE dbo.Materials ADD Unit NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudMaterials_Unit_Migration DEFAULT (N'') WITH VALUES; IF COL_LENGTH(N'dbo.Materials',N'SupplierId') IS NULL ALTER TABLE dbo.Materials ADD SupplierId INT NULL; IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_Materials_MaterialCode' AND object_id=OBJECT_ID(N'dbo.Materials')) CREATE UNIQUE INDEX UX_Materials_MaterialCode ON dbo.Materials(MaterialCode);",
-            "IF OBJECT_ID(N'dbo.Promos',N'U') IS NULL CREATE TABLE dbo.Promos (PromoId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudPromos PRIMARY KEY,PromoCode NVARCHAR(50) NOT NULL,Description NVARCHAR(250) NOT NULL,DiscountPercent DECIMAL(5,2) NOT NULL,IsActive BIT NOT NULL,CreatedAt DATETIME2 NOT NULL,DiscountType NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPromos_DiscountType DEFAULT (N'Percent'),DiscountValue DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_DiscountValue DEFAULT (0),MinOrderAmount DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_MinOrderAmount DEFAULT (0),ExpiryDate DATETIME2 NULL); IF COL_LENGTH(N'dbo.Promos',N'DiscountType') IS NULL ALTER TABLE dbo.Promos ADD DiscountType NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPromos_DiscountType_Migration DEFAULT (N'Percent') WITH VALUES; IF COL_LENGTH(N'dbo.Promos',N'DiscountValue') IS NULL ALTER TABLE dbo.Promos ADD DiscountValue DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_DiscountValue_Migration DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'dbo.Promos',N'MinOrderAmount') IS NULL ALTER TABLE dbo.Promos ADD MinOrderAmount DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_MinOrderAmount_Migration DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'dbo.Promos',N'ExpiryDate') IS NULL ALTER TABLE dbo.Promos ADD ExpiryDate DATETIME2 NULL; IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_Promos_PromoCode' AND object_id=OBJECT_ID(N'dbo.Promos')) CREATE UNIQUE INDEX UX_Promos_PromoCode ON dbo.Promos(PromoCode);",
+            "IF OBJECT_ID(N'dbo.Materials',N'U') IS NULL CREATE TABLE dbo.Materials (MaterialId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudMaterials PRIMARY KEY,MaterialCode NVARCHAR(50) NOT NULL,MaterialName NVARCHAR(120) NOT NULL,Category NVARCHAR(80) NOT NULL,UnitOfMeasure NVARCHAR(30) NOT NULL,UnitCost DECIMAL(18,2) NOT NULL,QuantityOnHand DECIMAL(18,3) NOT NULL,ReorderLevel DECIMAL(18,2) NOT NULL,IsActive BIT NOT NULL,LastUpdatedAt DATETIME2 NOT NULL,BranchId INT NULL,CurrentStock DECIMAL(18,3) NOT NULL CONSTRAINT DF_CloudMaterials_CurrentStock DEFAULT (0),Unit NVARCHAR(30) NOT NULL CONSTRAINT DF_CloudMaterials_Unit DEFAULT (N''),SupplierId INT NULL,IsArchived BIT NOT NULL CONSTRAINT DF_CloudMaterials_IsArchived DEFAULT (0)); IF COL_LENGTH(N'dbo.Materials',N'BranchId') IS NULL ALTER TABLE dbo.Materials ADD BranchId INT NULL; IF COL_LENGTH(N'dbo.Materials',N'CurrentStock') IS NULL ALTER TABLE dbo.Materials ADD CurrentStock DECIMAL(18,3) NOT NULL CONSTRAINT DF_CloudMaterials_CurrentStock_Migration DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'dbo.Materials',N'Unit') IS NULL ALTER TABLE dbo.Materials ADD Unit NVARCHAR(30) NOT NULL CONSTRAINT DF_CloudMaterials_Unit_Migration DEFAULT (N'') WITH VALUES; IF COL_LENGTH(N'dbo.Materials',N'SupplierId') IS NULL ALTER TABLE dbo.Materials ADD SupplierId INT NULL; IF COL_LENGTH(N'dbo.Materials',N'IsArchived') IS NULL ALTER TABLE dbo.Materials ADD IsArchived BIT NOT NULL CONSTRAINT DF_CloudMaterials_IsArchived_Migration DEFAULT (0) WITH VALUES; IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.Materials') AND name=N'QuantityOnHand' AND scale<3) ALTER TABLE dbo.Materials ALTER COLUMN QuantityOnHand DECIMAL(18,3) NOT NULL; IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.Materials') AND name=N'CurrentStock' AND scale<3) ALTER TABLE dbo.Materials ALTER COLUMN CurrentStock DECIMAL(18,3) NOT NULL; IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_Materials_MaterialCode' AND object_id=OBJECT_ID(N'dbo.Materials')) CREATE UNIQUE INDEX UX_Materials_MaterialCode ON dbo.Materials(MaterialCode);",
+            "IF OBJECT_ID(N'dbo.MaterialStockBatches',N'U') IS NULL CREATE TABLE dbo.MaterialStockBatches (BatchId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudMaterialStockBatches PRIMARY KEY,BranchId INT NOT NULL,MaterialId INT NOT NULL,BatchCode NVARCHAR(100) NULL,SupplierReference NVARCHAR(150) NULL,ReceivedDate DATETIME2 NOT NULL,ExpiryDate DATE NULL,InitialQty DECIMAL(18,3) NOT NULL,RemainingQty DECIMAL(18,3) NOT NULL,UnitCost DECIMAL(18,4) NOT NULL,CreatedBy NVARCHAR(80) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudMaterialStockBatches_CreatedAt DEFAULT SYSUTCDATETIME()); IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'IX_MaterialStockBatches_FIFO' AND object_id=OBJECT_ID(N'dbo.MaterialStockBatches')) CREATE INDEX IX_MaterialStockBatches_FIFO ON dbo.MaterialStockBatches(BranchId,MaterialId,ReceivedDate,BatchId) INCLUDE(ExpiryDate,RemainingQty,UnitCost,BatchCode);",
+            "IF OBJECT_ID(N'dbo.Promos',N'U') IS NULL CREATE TABLE dbo.Promos (PromoId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudPromos PRIMARY KEY,PromoCode NVARCHAR(50) NOT NULL,Description NVARCHAR(250) NOT NULL,RetentionReason NVARCHAR(500) NULL,DiscountPercent DECIMAL(5,2) NOT NULL,IsActive BIT NOT NULL,CreatedAt DATETIME2 NOT NULL,DiscountType NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPromos_DiscountType DEFAULT (N'Percent'),DiscountValue DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_DiscountValue DEFAULT (0),MinOrderAmount DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_MinOrderAmount DEFAULT (0),ExpiryDate DATETIME2 NULL); IF COL_LENGTH(N'dbo.Promos',N'DiscountType') IS NULL ALTER TABLE dbo.Promos ADD DiscountType NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPromos_DiscountType_Migration DEFAULT (N'Percent') WITH VALUES; IF COL_LENGTH(N'dbo.Promos',N'DiscountValue') IS NULL ALTER TABLE dbo.Promos ADD DiscountValue DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_DiscountValue_Migration DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'dbo.Promos',N'MinOrderAmount') IS NULL ALTER TABLE dbo.Promos ADD MinOrderAmount DECIMAL(12,2) NOT NULL CONSTRAINT DF_CloudPromos_MinOrderAmount_Migration DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'dbo.Promos',N'ExpiryDate') IS NULL ALTER TABLE dbo.Promos ADD ExpiryDate DATETIME2 NULL; IF COL_LENGTH(N'dbo.Promos',N'RetentionReason') IS NULL ALTER TABLE dbo.Promos ADD RetentionReason NVARCHAR(500) NULL; IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_Promos_PromoCode' AND object_id=OBJECT_ID(N'dbo.Promos')) CREATE UNIQUE INDEX UX_Promos_PromoCode ON dbo.Promos(PromoCode);",
             "IF OBJECT_ID(N'dbo.Enquiries',N'U') IS NULL CREATE TABLE dbo.Enquiries (EnquiryId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudEnquiries PRIMARY KEY,EnquiryCode NVARCHAR(50) NOT NULL,ClientId INT NOT NULL,ProductCategory NVARCHAR(80) NOT NULL,Specifications NVARCHAR(1000) NOT NULL,EstimatedCost DECIMAL(18,2) NOT NULL,Status NVARCHAR(30) NOT NULL,FollowUpDate DATETIME2 NULL,CreatedAt DATETIME2 NOT NULL,IsArchived BIT NOT NULL CONSTRAINT DF_CloudEnquiries_IsArchived DEFAULT (0),CONSTRAINT FK_CloudEnquiries_Clients FOREIGN KEY(ClientId) REFERENCES dbo.Clients(ClientId)); IF COL_LENGTH(N'dbo.Enquiries',N'IsArchived') IS NULL ALTER TABLE dbo.Enquiries ADD IsArchived BIT NOT NULL CONSTRAINT DF_CloudEnquiries_IsArchived_Migration DEFAULT (0) WITH VALUES; IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_Enquiries_EnquiryCode' AND object_id=OBJECT_ID(N'dbo.Enquiries')) CREATE UNIQUE INDEX UX_Enquiries_EnquiryCode ON dbo.Enquiries(EnquiryCode);",
             "IF OBJECT_ID(N'dbo.PrintOrders',N'U') IS NULL CREATE TABLE dbo.PrintOrders (PrintOrderId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudPrintOrders PRIMARY KEY,TicketNumber NVARCHAR(50) NOT NULL,ClientId INT NOT NULL,MaterialId INT NOT NULL,ProductCategory NVARCHAR(80) NOT NULL,Specifications NVARCHAR(1000) NOT NULL,WidthInches DECIMAL(10,2) NOT NULL,HeightInches DECIMAL(10,2) NOT NULL,Quantity INT NOT NULL,ArtworkNotes NVARCHAR(500) NOT NULL,Status NVARCHAR(30) NOT NULL,Subtotal DECIMAL(18,2) NOT NULL,DiscountAmount DECIMAL(18,2) NOT NULL,TotalAmount DECIMAL(18,2) NOT NULL,PaymentStatus NVARCHAR(20) NOT NULL,DueDate DATETIME2 NULL,CreatedAt DATETIME2 NOT NULL,CONSTRAINT FK_CloudPrintOrders_Clients FOREIGN KEY(ClientId) REFERENCES dbo.Clients(ClientId),CONSTRAINT FK_CloudPrintOrders_Materials FOREIGN KEY(MaterialId) REFERENCES dbo.Materials(MaterialId)); IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_PrintOrders_TicketNumber' AND object_id=OBJECT_ID(N'dbo.PrintOrders')) CREATE UNIQUE INDEX UX_PrintOrders_TicketNumber ON dbo.PrintOrders(TicketNumber);",
+            "IF OBJECT_ID(N'dbo.MaterialOrderConsumptions',N'U') IS NULL CREATE TABLE dbo.MaterialOrderConsumptions (PrintOrderId INT NOT NULL CONSTRAINT PK_CloudMaterialOrderConsumptions PRIMARY KEY,BranchId INT NOT NULL,MaterialId INT NOT NULL,Quantity DECIMAL(18,3) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudMaterialOrderConsumptions_CreatedAt DEFAULT SYSUTCDATETIME());",
             "IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'EquipmentName') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD EquipmentName NVARCHAR(100) NULL; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'ArtworkFilePath') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD ArtworkFilePath NVARCHAR(1000) NULL; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'ProductionNotes') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD ProductionNotes NVARCHAR(1000) NULL; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'ProductionStatus') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD ProductionStatus NVARCHAR(40) NULL CONSTRAINT DF_CloudPrintOrders_ProductionStatus DEFAULT N'Queued' WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'IsArchived') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD IsArchived BIT NOT NULL CONSTRAINT DF_CloudPrintOrders_IsArchived DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'UpdatedAt') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudPrintOrders_UpdatedAt DEFAULT GETDATE() WITH VALUES;",
             "IF COL_LENGTH(N'dbo.PrintOrders',N'CreatedByStaffUserId') IS NULL ALTER TABLE dbo.PrintOrders ADD CreatedByStaffUserId INT NULL; IF COL_LENGTH(N'dbo.PrintOrders',N'ProductionStaffUserId') IS NULL ALTER TABLE dbo.PrintOrders ADD ProductionStaffUserId INT NULL; IF COL_LENGTH(N'dbo.PrintOrders',N'ProductionStartedAt') IS NULL ALTER TABLE dbo.PrintOrders ADD ProductionStartedAt DATETIME2 NULL; IF COL_LENGTH(N'dbo.PrintOrders',N'ProductionCompletedAt') IS NULL ALTER TABLE dbo.PrintOrders ADD ProductionCompletedAt DATETIME2 NULL; IF COL_LENGTH(N'dbo.PrintOrders',N'ReworkCount') IS NULL ALTER TABLE dbo.PrintOrders ADD ReworkCount INT NOT NULL CONSTRAINT DF_CloudPrintOrders_ReworkCount DEFAULT (0) WITH VALUES;",
             "IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'BranchId') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD BranchId INT NULL; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'AssignedEquipment') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD AssignedEquipment NVARCHAR(100) NULL; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'HoldReason') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD HoldReason NVARCHAR(250) NULL; IF COL_LENGTH(N'PrintCraftBackup.PrintOrders',N'AssignedStaffId') IS NULL ALTER TABLE PrintCraftBackup.PrintOrders ADD AssignedStaffId INT NULL;",
@@ -476,11 +599,11 @@ namespace PrintCraftCrm.Data
             "IF OBJECT_ID(N'PrintCraftBackup.VoidRefundRequests',N'U') IS NULL CREATE TABLE PrintCraftBackup.VoidRefundRequests (RequestId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudVoidRefundRequests PRIMARY KEY,BranchId INT NOT NULL,TicketNumber NVARCHAR(40) NOT NULL,InvoiceCode NVARCHAR(40) NOT NULL,Amount DECIMAL(12,2) NOT NULL,RequestType NVARCHAR(20) NOT NULL,Reason NVARCHAR(250) NOT NULL,RequestedBy NVARCHAR(80) NOT NULL,Status NVARCHAR(20) NOT NULL,OverrideNote NVARCHAR(250) NULL,ApprovedBy NVARCHAR(80) NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudVoidRefundRequests_CreatedAt DEFAULT GETDATE(),CONSTRAINT FK_CloudVoidRefundRequests_Branches FOREIGN KEY (BranchId) REFERENCES PrintCraftBackup.Branches(BranchId));",
             "IF OBJECT_ID(N'PrintCraftBackup.ServiceCatalog',N'U') IS NULL CREATE TABLE PrintCraftBackup.ServiceCatalog (ServiceId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudServiceCatalog PRIMARY KEY,ServiceName NVARCHAR(100) NOT NULL,Category NVARCHAR(60) NOT NULL,UnitType NVARCHAR(30) NOT NULL,BasePrice DECIMAL(12,2) NOT NULL,MaterialCost DECIMAL(12,2) NOT NULL,IsActive BIT NOT NULL CONSTRAINT DF_CloudServiceCatalog_IsActive DEFAULT (1));",
             "IF OBJECT_ID(N'PrintCraftBackup.ClientTiers',N'U') IS NULL CREATE TABLE PrintCraftBackup.ClientTiers (TierId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudClientTiers PRIMARY KEY,TierName NVARCHAR(60) NOT NULL,TierCode NVARCHAR(20) NULL,MinAnnualSpend DECIMAL(12,2) NOT NULL,CreditTerms NVARCHAR(30) NOT NULL,CreditLimit DECIMAL(12,2) NOT NULL);",
-            "IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTiers',N'U') IS NULL CREATE TABLE PrintCraftBackup.LoyaltyTiers (LoyaltyTierId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudLoyaltyTiers PRIMARY KEY,TierCode NVARCHAR(20) NOT NULL,DiscountPercent DECIMAL(5,2) NOT NULL,RequiredPoints INT NOT NULL,PointsEarnPer100 INT NOT NULL,IsActive BIT NOT NULL CONSTRAINT DF_CloudLoyaltyTiers_IsActive DEFAULT (1)); IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_LoyaltyTiers_TierCode' AND object_id=OBJECT_ID(N'PrintCraftBackup.LoyaltyTiers')) CREATE UNIQUE INDEX UX_LoyaltyTiers_TierCode ON PrintCraftBackup.LoyaltyTiers(TierCode);",
+            "IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTiers',N'U') IS NULL CREATE TABLE PrintCraftBackup.LoyaltyTiers (LoyaltyTierId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudLoyaltyTiers PRIMARY KEY,TierCode NVARCHAR(20) NOT NULL,DiscountPercent DECIMAL(5,2) NOT NULL,RequiredPoints INT NOT NULL,PointsEarnPer100 INT NOT NULL,RetentionReason NVARCHAR(500) NULL,IsActive BIT NOT NULL CONSTRAINT DF_CloudLoyaltyTiers_IsActive DEFAULT (1)); IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name=N'UX_LoyaltyTiers_TierCode' AND object_id=OBJECT_ID(N'PrintCraftBackup.LoyaltyTiers')) CREATE UNIQUE INDEX UX_LoyaltyTiers_TierCode ON PrintCraftBackup.LoyaltyTiers(TierCode);",
             "IF OBJECT_ID(N'PrintCraftBackup.BiRetentionActions',N'U') IS NULL CREATE TABLE PrintCraftBackup.BiRetentionActions (ActionId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudBiRetentionActions PRIMARY KEY,BranchId INT NULL,ActionType NVARCHAR(80) NOT NULL,TargetClientName NVARCHAR(120) NOT NULL,BiMetricTrigger NVARCHAR(120) NOT NULL,DocumentedReason NVARCHAR(500) NOT NULL,ExecutedBy NVARCHAR(80) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudBiRetentionActions_CreatedAt DEFAULT GETDATE(),CONSTRAINT FK_CloudBiRetentionActions_Branches FOREIGN KEY (BranchId) REFERENCES PrintCraftBackup.Branches(BranchId));",
             "IF OBJECT_ID(N'PrintCraftBackup.Subscriptions',N'U') IS NULL CREATE TABLE PrintCraftBackup.Subscriptions (SubscriptionId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudSubscriptions PRIMARY KEY,BranchId INT NOT NULL,PlanTier NVARCHAR(40) NOT NULL,MonthlyFee DECIMAL(12,2) NOT NULL,BillingStatus NVARCHAR(20) NOT NULL,RenewalDate DATETIME2 NOT NULL,CONSTRAINT FK_CloudSubscriptions_Branches FOREIGN KEY (BranchId) REFERENCES PrintCraftBackup.Branches(BranchId));",
-            "IF OBJECT_ID(N'PrintCraftBackup.PlatformPolicies',N'U') IS NULL CREATE TABLE PrintCraftBackup.PlatformPolicies (PolicyId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudPlatformPolicies PRIMARY KEY,PolicyType NVARCHAR(60) NOT NULL,Version NVARCHAR(20) NOT NULL,Content NVARCHAR(MAX) NOT NULL,UpdatedBy NVARCHAR(80) NOT NULL,UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudPlatformPolicies_UpdatedAt DEFAULT GETDATE());",
-            "IF OBJECT_ID(N'PrintCraftBackup.AuditLogs',N'U') IS NULL CREATE TABLE PrintCraftBackup.AuditLogs (LogId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudAuditLogs PRIMARY KEY,UserRole NVARCHAR(30) NOT NULL,Username NVARCHAR(80) NOT NULL,Module NVARCHAR(60) NOT NULL,Action NVARCHAR(80) NOT NULL,Details NVARCHAR(500) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudAuditLogs_CreatedAt DEFAULT GETDATE());",
+            "IF OBJECT_ID(N'PrintCraftBackup.PlatformPolicies',N'U') IS NULL CREATE TABLE PrintCraftBackup.PlatformPolicies (PolicyId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudPlatformPolicies PRIMARY KEY,PolicyType NVARCHAR(60) NOT NULL,Version NVARCHAR(20) NOT NULL,Content NVARCHAR(MAX) NOT NULL,ContentFormat NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPlatformPolicies_ContentFormat DEFAULT N'Text',Status NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPlatformPolicies_Status DEFAULT N'Published',UpdatedBy NVARCHAR(80) NOT NULL,UpdatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudPlatformPolicies_UpdatedAt DEFAULT GETDATE()); IF COL_LENGTH(N'PrintCraftBackup.PlatformPolicies',N'ContentFormat') IS NULL ALTER TABLE PrintCraftBackup.PlatformPolicies ADD ContentFormat NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPlatformPolicies_ContentFormat_Migration DEFAULT N'Text' WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.PlatformPolicies',N'Status') IS NULL ALTER TABLE PrintCraftBackup.PlatformPolicies ADD Status NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudPlatformPolicies_Status_Migration DEFAULT N'Published' WITH VALUES;",
+            "IF OBJECT_ID(N'PrintCraftBackup.AuditLogs',N'U') IS NULL CREATE TABLE PrintCraftBackup.AuditLogs (LogId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudAuditLogs PRIMARY KEY,UserRole NVARCHAR(30) NOT NULL,Username NVARCHAR(80) NOT NULL,Module NVARCHAR(60) NOT NULL,Action NVARCHAR(80) NOT NULL,Details NVARCHAR(500) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudAuditLogs_CreatedAt DEFAULT GETDATE(),UserId INT NULL,BranchId INT NULL,Outcome NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudAuditLogs_Outcome DEFAULT N'Recorded'); IF COL_LENGTH(N'PrintCraftBackup.AuditLogs',N'Outcome') IS NULL ALTER TABLE PrintCraftBackup.AuditLogs ADD Outcome NVARCHAR(20) NOT NULL CONSTRAINT DF_CloudAuditLogs_Outcome_Migration DEFAULT N'Recorded' WITH VALUES;",
             "IF COL_LENGTH(N'PrintCraftBackup.Clients',N'LifetimeSpend') IS NULL ALTER TABLE PrintCraftBackup.Clients ADD LifetimeSpend DECIMAL(18,2) NOT NULL CONSTRAINT DF_CloudClients_LifetimeSpend DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.Clients',N'TierId') IS NULL ALTER TABLE PrintCraftBackup.Clients ADD TierId INT NULL;",
             "IF COL_LENGTH(N'PrintCraftBackup.PaymentTransactions',N'LoyaltyRewardId') IS NULL ALTER TABLE PrintCraftBackup.PaymentTransactions ADD LoyaltyRewardId INT NULL; IF COL_LENGTH(N'PrintCraftBackup.PaymentTransactions',N'DiscountSource') IS NULL ALTER TABLE PrintCraftBackup.PaymentTransactions ADD DiscountSource NVARCHAR(20) NULL; IF COL_LENGTH(N'PrintCraftBackup.PaymentTransactions',N'TierMultiplier') IS NULL ALTER TABLE PrintCraftBackup.PaymentTransactions ADD TierMultiplier DECIMAL(6,2) NOT NULL CONSTRAINT DF_CloudPaymentTransactions_TierMultiplier DEFAULT (1) WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.PaymentTransactions',N'PromoUsageCounted') IS NULL ALTER TABLE PrintCraftBackup.PaymentTransactions ADD PromoUsageCounted BIT NOT NULL CONSTRAINT DF_CloudPaymentTransactions_PromoUsageCounted DEFAULT (0) WITH VALUES; IF COL_LENGTH(N'PrintCraftBackup.PaymentTransactions',N'LoyaltyRewardRedeemed') IS NULL ALTER TABLE PrintCraftBackup.PaymentTransactions ADD LoyaltyRewardRedeemed BIT NOT NULL CONSTRAINT DF_CloudPaymentTransactions_LoyaltyRewardRedeemed DEFAULT (0) WITH VALUES;",
             "IF COL_LENGTH(N'PrintCraftBackup.AuditLogs',N'UserId') IS NULL ALTER TABLE PrintCraftBackup.AuditLogs ADD UserId INT NULL; IF COL_LENGTH(N'PrintCraftBackup.AuditLogs',N'BranchId') IS NULL ALTER TABLE PrintCraftBackup.AuditLogs ADD BranchId INT NULL;",
@@ -492,8 +615,9 @@ namespace PrintCraftCrm.Data
             "UPDATE PrintCraftBackup.Enquiries SET BranchId=COALESCE((SELECT TOP (1) o.BranchId FROM PrintCraftBackup.PrintOrders o WHERE o.PrintOrderId=EnquiryId),(SELECT TOP (1) BranchId FROM dbo.Branches WHERE BranchCode=N'MAIN')) FROM PrintCraftBackup.Enquiries f WHERE f.BranchId IS NULL;",
             "IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name=N'FK_PrintCraftBackup_Enquiries_Branches') ALTER TABLE PrintCraftBackup.Enquiries ADD CONSTRAINT FK_PrintCraftBackup_Enquiries_Branches FOREIGN KEY (BranchId) REFERENCES dbo.Branches(BranchId);",
             "IF OBJECT_ID(N'PrintCraftBackup.Payments',N'U') IS NULL CREATE TABLE PrintCraftBackup.Payments(PaymentId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudPayments PRIMARY KEY,PaymentTransactionId INT NOT NULL,PrintOrderId INT NOT NULL,BranchId INT NOT NULL,Amount DECIMAL(18,2) NOT NULL,Method NVARCHAR(30) NOT NULL,ReferenceNo NVARCHAR(50) NULL,CreatedBy NVARCHAR(80) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudPayments_CreatedAt DEFAULT SYSUTCDATETIME());",
-            "IF OBJECT_ID(N'PrintCraftBackup.MaterialMovements',N'U') IS NULL CREATE TABLE PrintCraftBackup.MaterialMovements(MaterialMovementId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudMaterialMovements PRIMARY KEY,MaterialId INT NOT NULL,BranchId INT NOT NULL,MovementType NVARCHAR(40) NOT NULL,Quantity DECIMAL(18,3) NOT NULL,ReferenceCode NVARCHAR(50) NULL,Notes NVARCHAR(250) NULL,CreatedBy NVARCHAR(80) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudMaterialMovements_CreatedAt DEFAULT SYSUTCDATETIME());",
-            "IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTransactions',N'U') IS NULL CREATE TABLE PrintCraftBackup.LoyaltyTransactions(LoyaltyTransactionId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudLoyaltyTransactions PRIMARY KEY,ClientId INT NOT NULL,PrintOrderId INT NULL,PaymentTransactionId INT NULL,Points INT NOT NULL,TransactionType NVARCHAR(30) NOT NULL,Details NVARCHAR(250) NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudLoyaltyTransactions_CreatedAt DEFAULT SYSUTCDATETIME());"
+            "IF OBJECT_ID(N'PrintCraftBackup.MaterialMovements',N'U') IS NULL CREATE TABLE PrintCraftBackup.MaterialMovements(MaterialMovementId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudMaterialMovements PRIMARY KEY,MaterialId INT NOT NULL,BranchId INT NOT NULL,BatchId INT NULL,MovementType NVARCHAR(40) NOT NULL,Quantity DECIMAL(18,3) NOT NULL,ReferenceCode NVARCHAR(100) NULL,Notes NVARCHAR(500) NULL,CreatedBy NVARCHAR(80) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudMaterialMovements_CreatedAt DEFAULT SYSUTCDATETIME()); IF COL_LENGTH(N'PrintCraftBackup.MaterialMovements',N'BatchId') IS NULL ALTER TABLE PrintCraftBackup.MaterialMovements ADD BatchId INT NULL; IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'PrintCraftBackup.MaterialMovements') AND name=N'ReferenceCode' AND max_length<200) ALTER TABLE PrintCraftBackup.MaterialMovements ALTER COLUMN ReferenceCode NVARCHAR(100) NULL; IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'PrintCraftBackup.MaterialMovements') AND name=N'Notes' AND max_length<1000) ALTER TABLE PrintCraftBackup.MaterialMovements ALTER COLUMN Notes NVARCHAR(500) NULL;",
+            "IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTransactions',N'U') IS NULL CREATE TABLE PrintCraftBackup.LoyaltyTransactions(LoyaltyTransactionId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CloudLoyaltyTransactions PRIMARY KEY,ClientId INT NOT NULL,PrintOrderId INT NULL,PaymentTransactionId INT NULL,Points INT NOT NULL,TransactionType NVARCHAR(30) NOT NULL,Details NVARCHAR(500) NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_CloudLoyaltyTransactions_CreatedAt DEFAULT SYSUTCDATETIME());",
+            "IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTiers',N'U') IS NOT NULL AND COL_LENGTH(N'PrintCraftBackup.LoyaltyTiers',N'StartDate') IS NULL ALTER TABLE PrintCraftBackup.LoyaltyTiers ADD StartDate DATETIME2 NOT NULL CONSTRAINT DF_CloudLoyaltyTiers_StartDate DEFAULT SYSUTCDATETIME() WITH VALUES; IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTiers',N'U') IS NOT NULL AND COL_LENGTH(N'PrintCraftBackup.LoyaltyTiers',N'ExpiryDate') IS NULL ALTER TABLE PrintCraftBackup.LoyaltyTiers ADD ExpiryDate DATETIME2 NULL; IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTiers',N'U') IS NOT NULL AND COL_LENGTH(N'PrintCraftBackup.LoyaltyTiers',N'RetentionReason') IS NULL ALTER TABLE PrintCraftBackup.LoyaltyTiers ADD RetentionReason NVARCHAR(500) NULL; IF OBJECT_ID(N'PrintCraftBackup.LoyaltyTransactions',N'U') IS NOT NULL AND EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'PrintCraftBackup.LoyaltyTransactions') AND name=N'Details' AND max_length<1000) ALTER TABLE PrintCraftBackup.LoyaltyTransactions ALTER COLUMN Details NVARCHAR(500) NULL; IF OBJECT_ID(N'PrintCraftBackup.Branches',N'U') IS NOT NULL AND COL_LENGTH(N'PrintCraftBackup.Branches',N'ContactNumber') IS NULL ALTER TABLE PrintCraftBackup.Branches ADD ContactNumber NVARCHAR(30) NULL;"
         };
 
         private sealed class TableSpec
@@ -525,7 +649,7 @@ namespace PrintCraftCrm.Data
                 MaximizeBox = false;
                 MinimizeBox = false;
                 ShowInTaskbar = true;
-                AutoScaleMode = AutoScaleMode.Font;
+                AutoScaleMode = AutoScaleMode.Dpi;
                 ClientSize = new Size(560, 420);
                 BackColor = Color.FromArgb(248, 250, 252);
                 Font = new Font("Segoe UI", 9F);

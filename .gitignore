@@ -364,3 +364,4 @@ FodyWeavers.xsd
 
 # Local cloud credentials for the WinForms backup connection
 /PrintCraftCrm/appsettings.json
+session-state/

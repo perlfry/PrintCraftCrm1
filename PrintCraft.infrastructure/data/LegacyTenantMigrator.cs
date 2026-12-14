@@ -76,10 +76,10 @@ BEGIN TRY
         OUTER APPLY (SELECT TOP (1) PrintOrderId FROM {tenantName}.dbo.PrintOrders o0 WHERE o0.TicketNumber=f.TicketNumber ORDER BY PrintOrderId) o;
 
     DECLARE @dropForeignKeys NVARCHAR(MAX);
-    SELECT @dropForeignKeys = (SELECT N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(name) + N';' FROM sys.foreign_keys WHERE parent_object_id IN (SELECT object_id FROM sys.tables WHERE name NOT IN (N'Companies',N'Devices',N'CompanyDatabases')) FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)');
+    SELECT @dropForeignKeys = (SELECT N'ALTER TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(parent_object_id)) + N'.' + QUOTENAME(OBJECT_NAME(parent_object_id)) + N' DROP CONSTRAINT ' + QUOTENAME(name) + N';' FROM sys.foreign_keys WHERE parent_object_id IN (SELECT object_id FROM sys.tables WHERE name NOT IN (N'Companies',N'Devices',N'CompanyDatabases',N'MasterUsers')) FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)');
     IF @dropForeignKeys IS NOT NULL EXEC sp_executesql @dropForeignKeys;
     DECLARE @dropTables NVARCHAR(MAX);
-    SELECT @dropTables = (SELECT N'DROP TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(object_id)) + N'.' + QUOTENAME(name) + N';' FROM sys.tables WHERE name NOT IN (N'Companies',N'Devices',N'CompanyDatabases') FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)');
+    SELECT @dropTables = (SELECT N'DROP TABLE ' + QUOTENAME(OBJECT_SCHEMA_NAME(object_id)) + N'.' + QUOTENAME(name) + N';' FROM sys.tables WHERE name NOT IN (N'Companies',N'Devices',N'CompanyDatabases',N'MasterUsers') FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)');
     IF @dropTables IS NOT NULL EXEC sp_executesql @dropTables;
     COMMIT TRANSACTION;
 END TRY

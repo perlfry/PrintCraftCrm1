@@ -26,5 +26,20 @@ namespace PrintCraftCrm.Properties
                 return defaultInstance;
             }
         }
+
+        [global::System.Configuration.UserScopedSettingAttribute()]
+        [global::System.Diagnostics.DebuggerNonUserCodeAttribute()]
+        [global::System.Configuration.DefaultSettingValueAttribute("")]
+        public string LastSignedInUsername
+        {
+            get
+            {
+                return ((string)(this["LastSignedInUsername"]));
+            }
+            set
+            {
+                this["LastSignedInUsername"] = value;
+            }
+        }
     }
 }

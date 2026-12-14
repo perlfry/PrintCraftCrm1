@@ -1,5 +1,11 @@
 <Project>
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'PrintCraftCrm'">
-	<Compile Include="$(MSBuildProjectDirectory)\Forms\RoleWorkspaceForm.cs" />
+	<Reference Include="System.Web.Extensions" />
+	<Reference Include="System.Configuration" />
+	<Compile Include="$(MSBuildProjectDirectory)\Data\TenantContext.cs" />
+	<Compile Remove="$(MSBuildProjectDirectory)\UI\SaaSThemeHelper.cs" />
+	<Compile Remove="Forms\MainAdminForm.cs;Forms\MainFrontDeskForm.cs;Forms\MainManagerForm.cs;Forms\MainProductionForm.cs;Forms\MainSuperAdminForm.cs;Forms\RoleWorkspaceForm.cs;Forms\Admin\AdminDashboardForm.cs" />
+	<Compile Include="$(MSBuildProjectDirectory)\Forms\FrontDesk\**\*.cs"
+			 Exclude="$(MSBuildProjectDirectory)\Forms\FrontDesk\FrontDeskDashboardForm.cs;$(MSBuildProjectDirectory)\Forms\FrontDesk\InquiriesQuotesForm.cs;$(MSBuildProjectDirectory)\Forms\FrontDesk\ManageClientProfilesForm.cs;$(MSBuildProjectDirectory)\Forms\FrontDesk\PrintOrdersForm.cs;$(MSBuildProjectDirectory)\Forms\FrontDesk\InvoicesPaymentsForm.cs;$(MSBuildProjectDirectory)\Forms\FrontDesk\LogFeedbackComplaintsForm.cs" />
   </ItemGroup>
 </Project>
