@@ -273,7 +273,7 @@ FROM dbo.StaffUsers s INNER JOIN dbo.Users u ON u.Username=s.Username
 INNER JOIN dbo.Branches b ON b.BranchId=u.BranchId
 WHERE s.StaffUserId=@Id AND s.IsActive=1 AND u.IsActive=1 AND b.Status=N'Active'
 AND s.RoleName=N'Production' AND u.Role=N'Production'
-AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BranchId=u.BranchId AND sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()));";
+AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()));";
         await using var command = new SqlCommand(sql, connection, transaction);
         command.Parameters.Add("@Id", SqlDbType.Int).Value = staffUserId;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -284,7 +284,7 @@ AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BranchId=u.BranchId AND
 
     private static async Task<int> ReadBranchIdAsync(SqlConnection connection, SqlTransaction? transaction, int staffUserId, CancellationToken cancellationToken)
     {
-        const string sql = "SELECT u.BranchId FROM dbo.Users AS u INNER JOIN dbo.StaffUsers AS s ON s.Username=u.Username INNER JOIN dbo.Branches b ON b.BranchId=u.BranchId WHERE s.StaffUserId=@Id AND s.IsActive=1 AND u.IsActive=1 AND b.Status=N'Active' AND s.RoleName=N'Production' AND u.Role=N'Production' AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BranchId=u.BranchId AND sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()));";
+        const string sql = "SELECT u.BranchId FROM dbo.Users AS u INNER JOIN dbo.StaffUsers AS s ON s.Username=u.Username INNER JOIN dbo.Branches b ON b.BranchId=u.BranchId WHERE s.StaffUserId=@Id AND s.IsActive=1 AND u.IsActive=1 AND b.Status=N'Active' AND s.RoleName=N'Production' AND u.Role=N'Production' AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()));";
         await using var command = new SqlCommand(sql, connection, transaction);
         command.Parameters.Add("@Id", SqlDbType.Int).Value = staffUserId;
         var value = await command.ExecuteScalarAsync(cancellationToken);

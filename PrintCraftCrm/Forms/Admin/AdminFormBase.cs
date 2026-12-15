@@ -11,6 +11,7 @@ using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml.Linq;
+using PrintCraftCrm.Data;
 using PrintCraftCrm.Services;
 
 namespace PrintCraftCrm.Forms.Admin
@@ -65,7 +66,11 @@ namespace PrintCraftCrm.Forms.Admin
             brand.Controls.Add(new Label { Text = "Enterprise operations", AutoSize = false, Location = new Point(67, 43), Size = new Size(158, 20), ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 7.5F), BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, UseMnemonic = false });
             var workspace = new Label { Text = "ADMINISTRATION", Dock = DockStyle.Fill, ForeColor = Muted, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Padding = new Padding(16, 8, 0, 8), TextAlign = ContentAlignment.MiddleLeft, BackColor = Navy, Margin = Padding.Empty, UseMnemonic = false };
             var nav = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = Navy, Padding = new Padding(8, 0, 8, 0) };
-            foreach (var module in Modules) AddNavigation(nav, module, currentPage);
+            foreach (var module in Modules)
+            {
+                if (!CanOpenModule(module)) continue;
+                AddNavigation(nav, module, currentPage);
+            }
             nav.Resize += delegate { foreach (Control item in nav.Controls) item.Width = Math.Max(150, nav.ClientSize.Width - 16); };
             var footer = new Label { Text = "PRINTCRAFT / ALL BRANCHES\r\nAdministrator workspace", Dock = DockStyle.Fill, ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 8F), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(16, 0, 8, 0), BackColor = Navy, UseMnemonic = false, Margin = Padding.Empty };
             side.Controls.Add(brand, 0, 0); side.Controls.Add(workspace, 0, 1); side.Controls.Add(nav, 0, 2); side.Controls.Add(footer, 0, 3); sidebar.Controls.Add(side);
@@ -74,7 +79,7 @@ namespace PrintCraftCrm.Forms.Admin
             var top = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(20, 0, 20, 0) };
             var badge = new PrintCraftCrm.UI.RoundedPanel { Size = new Size(258, 38), BackColor = Navy, BorderColor = Border, Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 13) };
             badge.Controls.Add(new Label { Text = (string.IsNullOrWhiteSpace(StaffName) ? "Administrator" : StaffName) + " · Admin", Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false });
-            var signOut = new Button { Text = "Sign Out", Size = new Size(110, 38), Location = new Point(0, 13), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Navy, Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false, TextAlign = ContentAlignment.MiddleCenter, Padding = Padding.Empty };
+            var signOut = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 13), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Navy, Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false, TextAlign = ContentAlignment.MiddleCenter, Padding = Padding.Empty };
             signOut.FlatAppearance.BorderColor = Border; signOut.FlatAppearance.BorderSize = 1; signOut.Click += delegate { SignOut(); };
             var date = new Label { Text = DateTime.Now.ToString("dddd, dd MMM yyyy").ToUpperInvariant() + "  |  PrintCraft - Main Branch", AutoSize = true, ForeColor = Muted, Font = new Font("Segoe UI", 8.5F), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 23), UseMnemonic = false };
             top.Controls.Add(badge); top.Controls.Add(signOut); top.Controls.Add(date);
@@ -94,6 +99,7 @@ namespace PrintCraftCrm.Forms.Admin
 
         protected void OpenModule(string title)
         {
+            if (!CanOpenModule(title)) return;
             Form next = null;
             if (title == "BI & Sales Analytics") next = new BiSalesAnalyticsForm(User, LoginForm);
             else if (title == "Executive Reports") next = new ExecutiveReportsForm(User, LoginForm);
@@ -104,6 +110,14 @@ namespace PrintCraftCrm.Forms.Admin
             else if (title == "Loyalty Program") next = new LoyaltyProgramForm(User, LoginForm);
             else if (title == "Manage Branches") next = new ManageBranchesForm(User, LoginForm);
             if (next != null) { next.Show(); Hide(); }
+        }
+
+        private static bool CanOpenModule(string title)
+        {
+            if (title == "Manage Branches") return SubscriptionFeatureGate.CanUseBranching;
+            if (title == "Promos & Discounts" || title == "Loyalty Program") return SubscriptionFeatureGate.CanUseActions;
+            if (title == "Executive Reports") return SubscriptionFeatureGate.CanUseBusinessIntelligence;
+            return true;
         }
 
         protected void SignOut()

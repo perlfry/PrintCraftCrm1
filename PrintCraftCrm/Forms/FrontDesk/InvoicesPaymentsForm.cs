@@ -14,6 +14,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 using PrintCraftCrm.UI;
 
 namespace PrintCraftCrm.Forms.FrontDesk
@@ -107,8 +108,10 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var top = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(20, 0, 20, 0), Margin = Padding.Empty };
             var name = SaaSThemeHelper.FrontDeskTheme.GetOperatorName(currentUser);
             var badge = new BorderPanel { Size = new Size(258, 34), Radius = 18, BackColor = Color.FromArgb(30, 41, 59), BorderColor = Color.FromArgb(51, 65, 85), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 15) };
-            badge.Controls.Add(new Label { Text = name + " · Front Desk", Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent, Tag = "FrontDeskOperatorBadge" });
-            var signOut = new Button { Text = "Sign Out", Size = new Size(88, 34), Location = new Point(0, 15), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
+            var lblUserBadge = new Label { Text = name + " · Front Desk", Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent };
+            SaaSThemeHelper.FrontDeskTheme.ProtectOperatorBadge(this, lblUserBadge);
+            badge.Controls.Add(lblUserBadge);
+            var signOut = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 14), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
             signOut.FlatAppearance.BorderColor = Border; signOut.FlatAppearance.BorderSize = 1; signOut.Click += delegate { SignOut(); };
             var date = new Label { Text = DateTime.Now.ToString("dddd, dd MMM yyyy", CultureInfo.CurrentCulture).ToUpperInvariant() + "  |  PrintCraft - Main Branch", AutoSize = true, ForeColor = Muted, Font = new Font("Segoe UI", 8.5F), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 23), UseMnemonic = false };
             top.Controls.Add(badge); top.Controls.Add(signOut); top.Controls.Add(date);
@@ -393,7 +396,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             try
             {
                 var lookup = ApiGet<CheckoutLookupResponse>("api/frontdesk/invoices-payments/lookups");
-                if (lookup.Orders.Count == 0) { MessageBox.Show(this, "There are no print orders without an active invoice.", "No eligible print orders", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+                if (lookup.Orders.Count == 0) { MessageBox.Show(this, "No completed print orders awaiting invoicing. Complete a queued print job in Production first.", "No eligible print orders", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
                 using (var dialog = new Form { Text = "Create invoice", ClientSize = new Size(720, 520), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, AutoScroll = true, BackColor = Color.White, AutoScaleMode = AutoScaleMode.Dpi })
                 {
                     var card = new Panel { Location = new Point(28, 92), Size = new Size(664, 368), BackColor = ColorTranslator.FromHtml("#F8FAFC") };
@@ -412,6 +415,13 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     var totalLine = new Label { Location = new Point(10, 38), Size = new Size(594, 16), ForeColor = Navy, Font = new Font("Segoe UI", 9F, FontStyle.Bold), Text = "Total Due: PHP 0.00", AutoEllipsis = true };
                     calculationCard.Controls.Add(subtotalLine); calculationCard.Controls.Add(discountLine); calculationCard.Controls.Add(totalLine);
                     AddField(card, "Select Print Order *", orderSelect, 24, 14); AddField(card, "Client Name", clientName, 340, 14); AddField(card, "Invoice Date *", invoiceDate, 24, 96); AddField(card, "Due Date *", dueDate, 242, 96); AddField(card, "Initial Status *", initialStatus, 460, 96); AddField(card, "Promo Code (eligible codes or enter manually)", promoCode, 24, 186); AddField(card, "Redeem Loyalty Reward", rewardSelect, 320, 186);
+                    if (!SubscriptionFeatureGate.CanUseActions)
+                    {
+                        promoCode.Visible = false;
+                        rewardSelect.Visible = false;
+                        offerSummary.Visible = false;
+                        foreach (var label in card.Controls.OfType<Label>().Where(item => item.Text.StartsWith("Promo Code", StringComparison.OrdinalIgnoreCase) || item.Text == "Redeem Loyalty Reward")) label.Visible = false;
+                    }
                     card.Controls.Add(offerSummary); card.Controls.Add(calculationCard);
                     OfferResponse currentOffer = null;
                     var updatingRewards = false;
@@ -422,6 +432,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     generate.FlatAppearance.BorderSize = 0;
                     Func<string> readPromoCode = delegate
                     {
+                        if (!SubscriptionFeatureGate.CanUseActions) return string.Empty;
                         var selectedPromo = promoCode.SelectedItem as PromoOption;
                         return selectedPromo != null && string.Equals(promoCode.Text, selectedPromo.Display, StringComparison.OrdinalIgnoreCase) ? selectedPromo.PromoCode ?? string.Empty : promoCode.Text.Trim();
                     };
@@ -429,11 +440,12 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     {
                         var selectedOrder = orderSelect.SelectedItem as CheckoutOrder;
                         var offer = currentOffer == null ? null : currentOffer.Offer;
-                        var rewardId = rewardSelect.SelectedValue == null ? 0 : Convert.ToInt32(rewardSelect.SelectedValue, CultureInfo.InvariantCulture);
+                        var rewardId = !SubscriptionFeatureGate.CanUseActions || rewardSelect.SelectedValue == null ? 0 : Convert.ToInt32(rewardSelect.SelectedValue, CultureInfo.InvariantCulture);
                         generate.Enabled = selectedOrder != null && offer != null && offer.TotalDue > 0m && (string.IsNullOrWhiteSpace(readPromoCode()) || offer.PromoEligible) && (rewardId == 0 || offer.RewardEligible) && dueDate.Value.Date >= invoiceDate.Value.Date;
                     };
                     Action loadEligiblePromos = delegate
                     {
+                        if (!SubscriptionFeatureGate.CanUseActions) return;
                         var order = orderSelect.SelectedItem as CheckoutOrder;
                         if (order == null || promoOrderId == order.PrintOrderId) return;
                         promoOrderId = order.PrintOrderId;
@@ -455,10 +467,10 @@ namespace PrintCraftCrm.Forms.FrontDesk
                         var order = orderSelect.SelectedItem as CheckoutOrder;
                         if (order == null) { currentOffer = null; updateGenerateAvailability(); return; }
                         clientName.Text = order.ClientName;
-                        loadEligiblePromos();
+                        if (SubscriptionFeatureGate.CanUseActions) loadEligiblePromos();
                         try
                         {
-                            var rewardId = rewardSelect.SelectedValue == null ? 0 : Convert.ToInt32(rewardSelect.SelectedValue, CultureInfo.InvariantCulture);
+                            var rewardId = !SubscriptionFeatureGate.CanUseActions || rewardSelect.SelectedValue == null ? 0 : Convert.ToInt32(rewardSelect.SelectedValue, CultureInfo.InvariantCulture);
                             var promo = readPromoCode();
                             currentOffer = ApiGet<OfferResponse>("api/frontdesk/invoices-payments/checkout/offers?printOrderId=" + order.PrintOrderId.ToString(CultureInfo.InvariantCulture) + "&promoCode=" + Uri.EscapeDataString(promo) + "&rewardId=" + rewardId.ToString(CultureInfo.InvariantCulture));
                             var offer = currentOffer.Offer;
@@ -466,11 +478,11 @@ namespace PrintCraftCrm.Forms.FrontDesk
                             var source = offer.DiscountSource == "Tier" ? "Client tier · " + offer.TierName : offer.DiscountSource == "Promo" ? "Promo · " + offer.PromoCode : offer.DiscountSource == "Loyalty" ? "Loyalty reward · " + offer.RewardCode : "No discount rule";
                             discountLine.Text = "Applied Discount: -" + Php(offer.BestDiscount) + " · " + source;
                             totalLine.Text = "Total Due: " + Php(offer.TotalDue);
-                            offerSummary.Text = "Client tier: " + (string.IsNullOrWhiteSpace(offer.TierName) ? "Standard" : offer.TierName) + " · Tier discount: " + Php(offer.TierDiscount) + " · Loyalty balance: " + offer.LoyaltyPoints.ToString("N0", CultureInfo.CurrentCulture) + " points";
+                            offerSummary.Text = "Client tier: " + (string.IsNullOrWhiteSpace(offer.TierName) ? "Standard" : offer.TierName) + " · Tier discount: " + Php(offer.TierDiscount) + (SubscriptionFeatureGate.CanUseActions ? " · Loyalty balance: " + offer.LoyaltyPoints.ToString("N0", CultureInfo.CurrentCulture) + " points" : string.Empty);
                             var promoInvalid = !string.IsNullOrWhiteSpace(promo) && !offer.PromoEligible;
                             if (promoInvalid) { offerSummary.Text = "Promo is not eligible. Choose a listed code or clear the field; other offers do not stack."; offerSummary.ForeColor = ColorTranslator.FromHtml("#D97706"); }
                             else offerSummary.ForeColor = Muted;
-                            if (!updatingRewards)
+                            if (SubscriptionFeatureGate.CanUseActions && !updatingRewards)
                             {
                                 updatingRewards = true;
                                 var previous = rewardSelect.SelectedValue == null ? 0 : Convert.ToInt32(rewardSelect.SelectedValue, CultureInfo.InvariantCulture);
@@ -501,14 +513,14 @@ namespace PrintCraftCrm.Forms.FrontDesk
                         if (MessageBox.Show(dialog, "Generate an invoice for " + order.TicketNumber + " totaling " + Php(currentOffer.Offer.TotalDue) + "?", "Confirm invoice", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                         try
                         {
-                            ApiPost<MutationResponse>("api/frontdesk/invoices-payments", new CreateInvoiceRequest { PrintOrderId = order.PrintOrderId, InvoiceDate = invoiceDate.Value.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), DueDate = dueDate.Value.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Status = Convert.ToString(initialStatus.SelectedItem), PromoCode = readPromoCode(), RewardId = rewardSelect.SelectedValue == null ? 0 : Convert.ToInt32(rewardSelect.SelectedValue, CultureInfo.InvariantCulture), StaffUserId = staffUserId });
+                            ApiPost<MutationResponse>("api/frontdesk/invoices-payments", new CreateInvoiceRequest { PrintOrderId = order.PrintOrderId, InvoiceDate = invoiceDate.Value.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), DueDate = dueDate.Value.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Status = Convert.ToString(initialStatus.SelectedItem), PromoCode = readPromoCode(), RewardId = !SubscriptionFeatureGate.CanUseActions || rewardSelect.SelectedValue == null ? 0 : Convert.ToInt32(rewardSelect.SelectedValue, CultureInfo.InvariantCulture), StaffUserId = staffUserId });
                             LoadInvoices(); MessageBox.Show(dialog, "The invoice was generated successfully.", "Invoice created", MessageBoxButtons.OK, MessageBoxIcon.Information); dialog.DialogResult = DialogResult.OK; dialog.Close();
                         }
                         catch (Exception exception) { ShowApiError("The invoice could not be created.", exception, dialog); }
                     };
                     refreshOffers();
                     dialog.Controls.Add(card); dialog.Controls.Add(cancel); dialog.Controls.Add(generate); dialog.AcceptButton = generate; dialog.CancelButton = cancel;
-                    SaaSThemeHelper.FrontDeskTheme.ApplyModalShell(dialog, "Create invoice", "Eligible tier, promo, and loyalty offers are compared; only the highest discount applies.");
+                    SaaSThemeHelper.FrontDeskTheme.ApplyModalShell(dialog, "Create invoice", SubscriptionFeatureGate.CanUseActions ? "Eligible tier, promo, and loyalty offers are compared; only the highest discount applies." : "Promo and loyalty discounts are unavailable on this subscription.");
                     dialog.ShowDialog(this);
                 }
             }

@@ -499,6 +499,17 @@ namespace PrintCraftCrm.Forms
                     return;
                 }
 
+                try
+                {
+                    int? branchId = result.User.IsNull("BranchId") ? (int?)null : Convert.ToInt32(result.User["BranchId"]);
+                    SubscriptionFeatureGate.Initialize(result.Role == "Super Admin" ? "Enterprise" : repository.GetActiveSubscriptionPlan(branchId));
+                }
+                catch (Exception exception)
+                {
+                    SubscriptionFeatureGate.Initialize("Starter");
+                    MessageBox.Show(this, "The active subscription could not be verified. Starter-level feature availability is in effect; your workspace remains available. " + exception.Message, "Subscription lookup warning", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
                 SaveRememberedUsername(Convert.ToString(result.User["Username"]));
                 roleForm = CreateRoleForm(result.User, result.Role);
                 roleForm.FormClosed += RoleForm_FormClosed;

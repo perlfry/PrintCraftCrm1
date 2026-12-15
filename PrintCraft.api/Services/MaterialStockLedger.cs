@@ -97,6 +97,40 @@ VALUES(@PrintOrderId,@BranchId,@MaterialId,@Quantity,SYSUTCDATETIME());", connec
         await marker.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    public static async Task EnsureAvailableAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        int branchId,
+        int materialId,
+        decimal quantity,
+        CancellationToken cancellationToken)
+    {
+        if (quantity <= 0m) throw new ArgumentOutOfRangeException(nameof(quantity), "Material usage must be greater than zero.");
+
+        decimal quantityOnHand;
+        decimal currentStock;
+        await using (var lockMaterial = new SqlCommand("SELECT QuantityOnHand,CurrentStock FROM dbo.Materials WITH (UPDLOCK,HOLDLOCK) WHERE MaterialId=@MaterialId AND BranchId=@BranchId AND IsActive=1;", connection, transaction))
+        {
+            Add(lockMaterial, "@MaterialId", SqlDbType.Int, materialId);
+            Add(lockMaterial, "@BranchId", SqlDbType.Int, branchId);
+            await using var reader = await lockMaterial.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new InvalidOperationException("The selected material is not active in this branch.");
+            quantityOnHand = reader.GetDecimal(0);
+            currentStock = reader.GetDecimal(1);
+        }
+
+        await using var availableCommand = new SqlCommand(@"SELECT COALESCE(SUM(RemainingQty),0)
+FROM dbo.MaterialStockBatches WITH (UPDLOCK,HOLDLOCK)
+WHERE BranchId=@BranchId AND MaterialId=@MaterialId AND RemainingQty>0 AND ISNULL(IsArchived,0)=0
+AND (ExpiryDate IS NULL OR ExpiryDate>=CONVERT(date,GETDATE()));", connection, transaction);
+        Add(availableCommand, "@BranchId", SqlDbType.Int, branchId);
+        Add(availableCommand, "@MaterialId", SqlDbType.Int, materialId);
+        var available = Convert.ToDecimal(await availableCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        if (available < quantity || quantityOnHand < quantity || currentStock < quantity)
+            throw new InvalidOperationException("Insufficient active FIFO batch stock. Available: " + Math.Min(available, Math.Min(quantityOnHand, currentStock)).ToString("0.###", CultureInfo.InvariantCulture) + "; requested: " + quantity.ToString("0.###", CultureInfo.InvariantCulture) + ".");
+    }
+
     public static async Task ConsumeFifoAsync(
         SqlConnection connection,
         SqlTransaction transaction,
@@ -123,6 +157,7 @@ VALUES(@PrintOrderId,@BranchId,@MaterialId,@Quantity,SYSUTCDATETIME());", connec
         await using (var select = new SqlCommand(@"SELECT BatchId,BatchCode,RemainingQty
 FROM dbo.MaterialStockBatches WITH (UPDLOCK,HOLDLOCK)
 WHERE BranchId=@BranchId AND MaterialId=@MaterialId AND RemainingQty>0
+AND ISNULL(IsArchived,0)=0
 AND (ExpiryDate IS NULL OR ExpiryDate>=CONVERT(date,GETDATE()))
 ORDER BY CASE WHEN ExpiryDate IS NULL THEN 1 ELSE 0 END,ExpiryDate,ReceivedDate,BatchId;", connection, transaction))
         {

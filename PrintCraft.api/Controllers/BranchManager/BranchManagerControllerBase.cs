@@ -31,7 +31,7 @@ public abstract class BranchManagerControllerBase : ControllerBase
 FROM dbo.StaffUsers AS s INNER JOIN dbo.Users AS u ON u.Username=s.Username
 INNER JOIN dbo.Branches AS b ON b.BranchId=u.BranchId
 WHERE s.StaffUserId=@StaffUserId AND s.IsActive=1 AND u.IsActive=1 AND b.Status=N'Active'
-AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BranchId=u.BranchId AND sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()))
+AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()))
 AND s.RoleName IN (N'Manager',N'BranchManager',N'Branch Manager') AND u.Role IN (N'Manager',N'BranchManager',N'Branch Manager');";
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.Add("@StaffUserId", SqlDbType.Int).Value = staffUserId;

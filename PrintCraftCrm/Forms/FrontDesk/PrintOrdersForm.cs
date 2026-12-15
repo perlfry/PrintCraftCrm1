@@ -165,8 +165,10 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var topBar = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(20, 0, 20, 0), Margin = Padding.Empty };
             var operatorName = SaaSThemeHelper.FrontDeskTheme.GetOperatorName(currentUser) + " · Front Desk";
             var badge = new BorderPanel { Size = new Size(258, 34), Radius = 18, BackColor = Color.FromArgb(30, 41, 59), BorderColor = Color.FromArgb(51, 65, 85), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 15) };
-            badge.Controls.Add(new Label { Text = operatorName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent, Tag = "FrontDeskOperatorBadge" });
-            var signOut = new Button { Text = "Sign Out", Size = new Size(88, 34), Location = new Point(0, 15), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
+            var lblUserBadge = new Label { Text = operatorName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent };
+            SaaSThemeHelper.FrontDeskTheme.ProtectOperatorBadge(this, lblUserBadge);
+            badge.Controls.Add(lblUserBadge);
+            var signOut = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 14), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
             signOut.FlatAppearance.BorderColor = Border;
             signOut.FlatAppearance.BorderSize = 1;
             signOut.Click += delegate { SignOut(); };
@@ -208,7 +210,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             orderQuantity = AddNumberField("Quantity", 105, 1, 100000, 0);
             orderArtwork = AddTextField("Artwork Notes", 260);
             SetPlaceholder(orderArtwork, "Enter artwork file name, size, or finishing notes...");
-            orderStatus = AddComboField("Status", new[] { "Pending", "In Production", "Ready for Pickup", "Completed" });
+            orderStatus = AddComboField("Status", new[] { "Queued", "Pending", "Printing", "In Production", "Ready for Pickup", "Completed" });
             var dueDateField = NewFieldPanel("Due Date", 194);
             orderDueDate = new DateTimePicker { Dock = DockStyle.Bottom, Height = 30, Font = new Font("Segoe UI", 9.5F), Format = DateTimePickerFormat.Short, Value = DateTime.Today.AddDays(7) };
             dueDateField.Controls.Add(orderDueDate);
@@ -533,7 +535,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 selectedId = 0;
                 ResetEditorInputs();
                 orderDueDate.Value = DateTime.Today.AddDays(7);
-                SelectText(orderStatus, "Pending");
+                SelectText(orderStatus, "Queued");
             }
             applyingOrder = false;
             ConfigureSelectedService();
@@ -552,6 +554,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 var panels = GetEditorPanels();
                 ConfigureEditorFields(card, true);
                 orderClient.Enabled = false;
+                orderStatus.Enabled = false;
                 orderStock.Font = new Font("Segoe UI", 8.5F, FontStyle.Bold);
                 orderArtwork.Height = 34;
                 orderArtwork.Multiline = false;
@@ -566,6 +569,23 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     var prompt = archived ? "Restore this print order to the active queue?" : "Archive this print order?";
                     if (MessageBox.Show(dialog, prompt, archived ? "Restore order" : "Archive order", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                     if (SetOrderArchived(row, !archived, dialog)) { dialog.DialogResult = DialogResult.OK; dialog.Close(); }
+                };
+                var released = row.Table.Columns.Contains("IsReleased") && Convert.ToBoolean(row["IsReleased"], CultureInfo.InvariantCulture);
+                var productionStatus = row.Table.Columns.Contains("ProductionStatus") ? TextValue(row, "ProductionStatus") : OrderStatusValue(row);
+                var canRelease = !archived && !released && (IsReadyForPickup(productionStatus) || string.Equals(productionStatus, "Completed", StringComparison.OrdinalIgnoreCase)) && string.Equals(TextValue(row, "PaymentStatus"), "Paid", StringComparison.OrdinalIgnoreCase);
+                var release = new Button { Text = "Release / picked up", Location = new Point(174, 502), Size = new Size(166, 38), BackColor = ColorTranslator.FromHtml("#15803D"), ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), FlatStyle = FlatStyle.Flat, Cursor = canRelease ? Cursors.Hand : Cursors.Default, UseMnemonic = false, Enabled = canRelease };
+                release.FlatAppearance.BorderSize = 0;
+                release.Click += delegate
+                {
+                    if (MessageBox.Show(dialog, "Confirm that this paid order has been released to the customer?", "Release order", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                    try
+                    {
+                        ApiPost<MutationResponse>("api/frontdesk/print-orders/" + selectedId.ToString(CultureInfo.InvariantCulture) + "/release", new { StaffUserId = GetUserInt("StaffUserId") });
+                        LoadOrderQueue();
+                        dialog.DialogResult = DialogResult.OK;
+                        dialog.Close();
+                    }
+                    catch (Exception exception) { ShowApiError(dialog, "The print order could not be released.", exception); }
                 };
                 var cancel = new Button { Text = "Cancel", Location = new Point(472, 502), Size = new Size(104, 38), BackColor = Color.White, ForeColor = ColorTranslator.FromHtml("#64748B"), Font = new Font("Segoe UI", 9F, FontStyle.Bold), FlatStyle = FlatStyle.Flat, DialogResult = DialogResult.Cancel, Cursor = Cursors.Hand, UseMnemonic = false };
                 cancel.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#CBD5E1");
@@ -584,6 +604,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 dialog.Controls.Add(title);
                 dialog.Controls.Add(subtitle);
                 dialog.Controls.Add(archive);
+                dialog.Controls.Add(release);
                 dialog.Controls.Add(cancel);
                 dialog.Controls.Add(save);
                 dialog.AcceptButton = save;
@@ -593,6 +614,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 finally
                 {
                     orderClient.Enabled = true;
+                    orderStatus.Enabled = true;
                     RestoreEditorPanels(panels);
                 }
             }
@@ -1430,6 +1452,8 @@ namespace PrintCraftCrm.Forms.FrontDesk
             table.Columns.Add("PaymentStatus", typeof(string));
             table.Columns.Add("DueDate", typeof(DateTime));
             table.Columns.Add("CreatedAt", typeof(DateTime));
+            table.Columns.Add("ProductionStatus", typeof(string));
+            table.Columns.Add("IsReleased", typeof(bool));
             foreach (var order in orders)
             {
                 var row = table.NewRow();
@@ -1454,6 +1478,8 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 row["PaymentStatus"] = order.PaymentStatus ?? string.Empty;
                 row["DueDate"] = order.DueDate.HasValue ? (object)order.DueDate.Value : DBNull.Value;
                 row["CreatedAt"] = order.CreatedAt.HasValue ? (object)order.CreatedAt.Value : DBNull.Value;
+                row["ProductionStatus"] = order.ProductionStatus ?? string.Empty;
+                row["IsReleased"] = order.IsReleased;
                 table.Rows.Add(row);
             }
             return table;
@@ -1572,7 +1598,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             if (string.Equals(status, "Printing", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Pre-Press", StringComparison.OrdinalIgnoreCase)) return "In Production";
             if (string.Equals(status, "ReadyForPickup", StringComparison.OrdinalIgnoreCase)) return "Ready for Pickup";
             if (string.Equals(status, "Complete", StringComparison.OrdinalIgnoreCase)) return "Completed";
-            if (string.Equals(status, "Pending", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "In Production", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Ready for Pickup", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Completed", StringComparison.OrdinalIgnoreCase)) return status;
+            if (string.Equals(status, "Queued", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Pending", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Printing", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "In Production", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Ready for Pickup", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Completed", StringComparison.OrdinalIgnoreCase)) return status;
             return "Pending";
         }
 
@@ -1684,7 +1710,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
         public sealed class ServiceOption { public int ServiceId { get; set; } public string ServiceName { get; set; } public string Category { get; set; } public string UnitOfMeasure { get; set; } public decimal SellingPrice { get; set; } public decimal MaterialCost { get; set; } }
         public sealed class QueueResponse { public List<PrintOrder> Orders { get; set; } public QueueCounts Counts { get; set; } public string ShowingText { get; set; } }
         public sealed class QueueCounts { public int AllCount { get; set; } public int QueuedCount { get; set; } public int PrintingCount { get; set; } public int CompleteCount { get; set; } public int ReadyCount { get; set; } public int ArchivedCount { get; set; } public int DueTodayCount { get; set; } }
-        public sealed class PrintOrder { public int PrintOrderId { get; set; } public string TicketNumber { get; set; } public int ClientId { get; set; } public int BranchId { get; set; } public int MaterialId { get; set; } public string ClientName { get; set; } public string ClientEmail { get; set; } public string ProductCategory { get; set; } public string MaterialType { get; set; } public string MaterialName { get; set; } public decimal WidthInches { get; set; } public decimal HeightInches { get; set; } public int Quantity { get; set; } public string ArtworkNotes { get; set; } public string Status { get; set; } public decimal Subtotal { get; set; } public decimal DiscountAmount { get; set; } public decimal TotalAmount { get; set; } public string PaymentStatus { get; set; } public DateTime? DueDate { get; set; } public DateTime? CreatedAt { get; set; } }
+        public sealed class PrintOrder { public int PrintOrderId { get; set; } public string TicketNumber { get; set; } public int ClientId { get; set; } public int BranchId { get; set; } public int MaterialId { get; set; } public string ClientName { get; set; } public string ClientEmail { get; set; } public string ProductCategory { get; set; } public string MaterialType { get; set; } public string MaterialName { get; set; } public decimal WidthInches { get; set; } public decimal HeightInches { get; set; } public int Quantity { get; set; } public string ArtworkNotes { get; set; } public string Status { get; set; } public decimal Subtotal { get; set; } public decimal DiscountAmount { get; set; } public decimal TotalAmount { get; set; } public string PaymentStatus { get; set; } public DateTime? DueDate { get; set; } public DateTime? CreatedAt { get; set; } public string ProductionStatus { get; set; } public bool IsReleased { get; set; } }
         public sealed class PricePreview { public decimal Subtotal { get; set; } public decimal Total { get; set; } public string AvailabilityText { get; set; } public string AvailabilityForeColor { get; set; } public string AvailabilityBackColor { get; set; } public bool OutOfStock { get; set; } }
         public sealed class SaveOrderRequest { public int ClientId { get; set; } public int ServiceId { get; set; } public int MaterialId { get; set; } public decimal Width { get; set; } public decimal Height { get; set; } public int Quantity { get; set; } public string ArtworkNotes { get; set; } public string Status { get; set; } public decimal Discount { get; set; } public string DueDate { get; set; } public int StaffUserId { get; set; } }
         public sealed class ArchiveRequest { public bool Archived { get; set; } public int StaffUserId { get; set; } }

@@ -123,8 +123,10 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var badgeTop = (64 - badgeHeight) / 2;
             var displayName = staffName + " · Front Desk";
             var badge = new BorderPanel { Size = new Size(258, badgeHeight), Radius = 18, BackColor = Color.FromArgb(30, 41, 59), BorderColor = Color.FromArgb(51, 65, 85), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, badgeTop) };
-            badge.Controls.Add(new Label { Text = displayName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false });
-            var signOut = new Button { Text = "Sign Out", Size = new Size(88, badgeHeight), Location = new Point(0, badgeTop), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand };
+            var lblUserBadge = new Label { Text = displayName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, UseCompatibleTextRendering = false, BackColor = Color.Transparent };
+            SaaSThemeHelper.FrontDeskTheme.ProtectOperatorBadge(this, lblUserBadge);
+            badge.Controls.Add(lblUserBadge);
+            var signOut = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 14), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
             signOut.FlatAppearance.BorderColor = Border;
             signOut.FlatAppearance.BorderSize = 1;
             signOut.Click += delegate { SignOut(); };

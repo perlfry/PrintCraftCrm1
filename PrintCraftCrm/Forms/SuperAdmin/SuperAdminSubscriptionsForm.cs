@@ -38,7 +38,7 @@ namespace PrintCraftCrm.Forms.SuperAdmin
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Canvas, Margin = Padding.Empty, Padding = Padding.Empty, AutoSize = false, AutoScroll = true };
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 82F)); layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             var header = new Panel { Dock = DockStyle.Fill, BackColor = Canvas };
-            header.Controls.Add(PageHeading("System Subscriptions", "Track plan assignments, billing cycles, renewals, and branch capacity."));
+            header.Controls.Add(PageHeading("System Subscriptions", "Track company plans, billing cycles, renewals, and shared user seats."));
             var add = ActionButton("+ Add Subscription", true); add.Width = 160; add.Location = new Point(0, 5); add.Anchor = AnchorStyles.Top | AnchorStyles.Right; add.Click += delegate { ShowAddSubscriptionDialog(); };
             var manage = ActionButton("Manage Plans", false); manage.Width = 118; manage.Location = new Point(0, 5); manage.Anchor = AnchorStyles.Top | AnchorStyles.Right; manage.Click += delegate { ManagePlans(); };
             header.Controls.Add(add); header.Controls.Add(manage); add.BringToFront(); manage.BringToFront(); header.Resize += delegate { manage.Left = header.ClientSize.Width - manage.Width; add.Left = manage.Left - add.Width - 8; };
@@ -56,21 +56,21 @@ namespace PrintCraftCrm.Forms.SuperAdmin
             var content = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Color.White, Margin = Padding.Empty, Padding = Padding.Empty };
             content.RowStyles.Add(new RowStyle(SizeType.Absolute, 52F)); content.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F)); content.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             var title = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
-            title.Controls.Add(new Label { Text = "Branch subscriptions", AutoSize = true, Location = new Point(0, 0), ForeColor = Navy, Font = new Font("Segoe UI", 12F, FontStyle.Bold) });
-            title.Controls.Add(new Label { Text = "Billing and seat allocation by branch account.", AutoSize = true, Location = new Point(0, 25), ForeColor = Muted, Font = new Font("Segoe UI", 8.5F) });
+            title.Controls.Add(new Label { Text = "Company subscriptions", AutoSize = true, Location = new Point(0, 0), ForeColor = Navy, Font = new Font("Segoe UI", 12F, FontStyle.Bold) });
+            title.Controls.Add(new Label { Text = "One subscription and shared seat pool per tenant company.", AutoSize = true, Location = new Point(0, 25), ForeColor = Muted, Font = new Font("Segoe UI", 8.5F) });
             var filters = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Color.White, Margin = new Padding(0, 2, 0, 5) };
             filters.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 66F)); filters.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34F));
-            search = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F), BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(0, 2, 8, 2) }; SetPlaceholder(search, "Search branch or subscription ID...");
+            search = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9F), BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(0, 2, 8, 2) }; SetPlaceholder(search, "Search company or subscription ID...");
             statusFilter = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 8.5F), Margin = new Padding(0, 2, 0, 2) }; statusFilter.Items.AddRange(new object[] { "All statuses", "Active", "Renewal due", "Paused", "Cancelled", "Not subscribed" }); statusFilter.SelectedIndex = 0;
             filters.Controls.Add(search, 0, 0); filters.Controls.Add(statusFilter, 1, 0);
             grid = CreateGrid(); grid.AutoGenerateColumns = false; grid.RowTemplate.Height = 46; ConfigureGovernanceGrid(grid, "Status");
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "SubscriptionId", DataPropertyName = "SubscriptionId", Visible = false });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "BranchId", DataPropertyName = "BranchId", Visible = false });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Branch account", HeaderText = "BRANCH ACCOUNT", DataPropertyName = "Branch account", FillWeight = 130, MinimumWidth = 115 });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Company account", HeaderText = "COMPANY / TENANT ACCOUNT", DataPropertyName = "Company account", FillWeight = 145, MinimumWidth = 135 });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Plan", HeaderText = "PLAN", DataPropertyName = "Plan", FillWeight = 60, MinimumWidth = 58 });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Billing cycle", HeaderText = "BILLING CYCLE", DataPropertyName = "Billing cycle", FillWeight = 85, MinimumWidth = 78 });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Next renewal", HeaderText = "NEXT RENEWAL", DataPropertyName = "Next renewal", FillWeight = 110, MinimumWidth = 95, DefaultCellStyle = new DataGridViewCellStyle { Format = "dd MMM yyyy" } });
-            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Branch seats", HeaderText = "BRANCH SEATS", DataPropertyName = "Branch seats", FillWeight = 100, MinimumWidth = 82 });
+            grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Company seats", HeaderText = "COMPANY SEATS", DataPropertyName = "Company seats", FillWeight = 100, MinimumWidth = 82 });
             grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Status", HeaderText = "STATUS", DataPropertyName = "Status", FillWeight = 65, MinimumWidth = 62 });
             grid.CellClick += delegate { SelectFromGrid(); };
             content.Controls.Add(title, 0, 0); content.Controls.Add(filters, 0, 1); content.Controls.Add(grid, 0, 2); card.Controls.Add(content);
@@ -84,13 +84,13 @@ namespace PrintCraftCrm.Forms.SuperAdmin
             var body = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = Color.White, Padding = new Padding(0, 0, 6, 0), Margin = Padding.Empty };
             body.Controls.Add(new Label { Text = "Edit subscription", AutoSize = true, ForeColor = Navy, Font = new Font("Segoe UI", 12F, FontStyle.Bold), Margin = new Padding(0, 0, 0, 2) });
             subscriptionCaption = new Label { Text = "Select a subscription", AutoSize = true, ForeColor = Muted, Font = new Font("Segoe UI", 8.5F), Margin = new Padding(0, 0, 0, 8) }; body.Controls.Add(subscriptionCaption);
-            AddEditorLabel(body, "Branch account *"); branch = AddBranchCombo(body);
+            AddEditorLabel(body, "Company / tenant account *"); branch = AddBranchCombo(body);
             AddEditorLabel(body, "Subscription plan *"); plan = AddPlanCombo(body);
-            AddEditorLabel(body, "Billing cycle *"); cycle = AddCombo(body, "Monthly", "Annual");
-            AddEditorLabel(body, "Seat limit *"); seats = AddTextInput(body, "e.g., 8");
+            AddEditorLabel(body, "Billing cycle *"); cycle = AddCombo(body, "1 Month", "6 Months", "1 Year"); cycle.Enabled = false;
+            AddEditorLabel(body, "Company seat limit *"); seats = AddTextInput(body, "e.g., 30"); seats.ReadOnly = true;
             AddEditorLabel(body, "Next renewal date *"); renewal = new DateTimePicker { Width = 290, Height = 30, Format = DateTimePickerFormat.Custom, CustomFormat = "dd MMM yyyy", Font = new Font("Segoe UI", 9F), Margin = new Padding(0, 1, 0, 8) }; body.Controls.Add(renewal);
             AddEditorLabel(body, "Subscription status *"); status = AddCombo(body, "Active", "Renewal due", "Paused", "Cancelled");
-            plan.SelectedIndexChanged += delegate { UpdateSeatDefault(); };
+            plan.SelectedIndexChanged += delegate { UpdateSeatDefault(); UpdatePlanBillingDefaults(); };
             var actions = new TableLayoutPanel { Width = 260, Height = 42, ColumnCount = 3, RowCount = 1, BackColor = Color.White, Margin = new Padding(0, 4, 0, 0), Padding = Padding.Empty };
             actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 34F)); actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33F)); actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33F));
             var cancel = ActionButton("Delete / Cancel", false); cancel.ForeColor = Color.FromArgb(185, 28, 28); cancel.BackColor = Color.FromArgb(254, 226, 226); cancel.Margin = new Padding(0, 0, 3, 0); cancel.Dock = DockStyle.Fill; cancel.Click += delegate { CancelSubscription(); };
@@ -107,7 +107,7 @@ namespace PrintCraftCrm.Forms.SuperAdmin
             {
                 subscriptions.Clear(); subscriptions.AddRange(repository.GetSuperAdminSubscriptions().Rows.Cast<DataRow>().Select(row => new SuperAdminSubscriptionDto { SubscriptionId = Convert.ToInt32(row["SubscriptionId"]), BranchId = Convert.ToInt32(row["BranchId"]), BranchName = Convert.ToString(row["BranchName"]), BranchCode = Convert.ToString(row["BranchCode"]), PlanTier = Convert.ToString(row["PlanTier"]), MonthlyFee = Convert.ToDecimal(row["MonthlyFee"]), BillingCycle = Convert.ToString(row["BillingCycle"]), SeatLimit = Convert.ToInt32(row["SeatLimit"]), AssignedSeats = Convert.ToInt32(row["AssignedSeats"]), BillingStatus = Convert.ToString(row["BillingStatus"]), RenewalDate = row.IsNull("RenewalDate") ? (DateTime?)null : Convert.ToDateTime(row["RenewalDate"]) }));
                 plans.Clear(); plans.AddRange(repository.GetSuperAdminSubscriptionPlans().Rows.Cast<DataRow>().Select(row => new SuperAdminPlanDto { PlanId = Convert.ToInt32(row["PlanId"]), PlanTier = Convert.ToString(row["PlanTier"]), MonthlyPrice = Convert.ToDecimal(row["MonthlyPrice"]), SeatLimit = Convert.ToInt32(row["SeatLimit"]), Description = Convert.ToString(row["Description"]), IsActive = Convert.ToBoolean(row["IsActive"]), ActiveSubscriptions = Convert.ToInt32(row["ActiveSubscriptions"]) }));
-                branches.Clear(); branches.AddRange(repository.GetSuperAdminBranches().Rows.Cast<DataRow>().Where(row => Convert.ToInt32(row["BranchId"]) > 0).Select(row => new SuperAdminBranchDto { BranchId = Convert.ToInt32(row["BranchId"]), BranchName = Convert.ToString(row["BranchName"]), BranchCode = Convert.ToString(row["BranchCode"]) }));
+                branches.Clear(); branches.AddRange(repository.GetSuperAdminSubscriptionAccounts().Rows.Cast<DataRow>().Select(row => new SuperAdminBranchDto { BranchId = Convert.ToInt32(row["BranchId"]), BranchName = Convert.ToString(row["BranchName"]), BranchCode = Convert.ToString(row["BranchCode"]) }));
                 BindCombos(); ApplyFilter();
             }
             catch (Exception exception) { ShowPageError("System subscriptions could not be loaded.", exception); }
@@ -115,7 +115,7 @@ namespace PrintCraftCrm.Forms.SuperAdmin
 
         private void BindCombos()
         {
-            var branchItems = branches.Select(item => new BranchOption { BranchId = item.BranchId, Display = item.BranchName + " (" + item.BranchCode + ")" }).ToList();
+            var branchItems = branches.Select(item => new BranchOption { BranchId = item.BranchId, Display = item.BranchName }).ToList();
             branch.DataSource = branchItems; branch.DisplayMember = "Display"; branch.ValueMember = "BranchId";
             BindPlans();
         }
@@ -131,10 +131,10 @@ namespace PrintCraftCrm.Forms.SuperAdmin
         private void ApplyFilter()
         {
             if (grid == null) return;
-            var term = InputValue(search, "Search branch or subscription ID..."); var selectedStatus = Convert.ToString(statusFilter.SelectedItem);
+            var term = InputValue(search, "Search company or subscription ID..."); var selectedStatus = Convert.ToString(statusFilter.SelectedItem);
             var rows = subscriptions.Where(item => (selectedStatus == "All statuses" || item.BillingStatus == selectedStatus) && (term.Length == 0 || (item.BranchName + " " + item.BranchCode + " SUB-" + item.SubscriptionId.ToString("D4", CultureInfo.InvariantCulture)).IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0)).ToList();
-            var table = new DataTable(); table.Columns.Add("SubscriptionId", typeof(int)); table.Columns.Add("BranchId", typeof(int)); table.Columns.Add("Branch account", typeof(string)); table.Columns.Add("Plan", typeof(string)); table.Columns.Add("Billing cycle", typeof(string)); table.Columns.Add("Next renewal", typeof(DateTime)); table.Columns.Add("Branch seats", typeof(string)); table.Columns.Add("Status", typeof(string));
-            foreach (var item in rows) table.Rows.Add(item.SubscriptionId, item.BranchId, item.BranchName + " (" + item.BranchCode + ")", item.PlanTier, item.BillingCycle, item.RenewalDate.HasValue ? (object)item.RenewalDate.Value : DBNull.Value, item.AssignedSeats.ToString(CultureInfo.InvariantCulture) + " / " + item.SeatLimit.ToString(CultureInfo.InvariantCulture), item.BillingStatus);
+            var table = new DataTable(); table.Columns.Add("SubscriptionId", typeof(int)); table.Columns.Add("BranchId", typeof(int)); table.Columns.Add("Company account", typeof(string)); table.Columns.Add("Plan", typeof(string)); table.Columns.Add("Billing cycle", typeof(string)); table.Columns.Add("Next renewal", typeof(DateTime)); table.Columns.Add("Company seats", typeof(string)); table.Columns.Add("Status", typeof(string));
+            foreach (var item in rows) table.Rows.Add(item.SubscriptionId, item.BranchId, item.BranchName, item.PlanTier, item.BillingCycle, item.RenewalDate.HasValue ? (object)item.RenewalDate.Value : DBNull.Value, item.AssignedSeats.ToString(CultureInfo.InvariantCulture) + " / " + SeatLimitDisplay(item.SeatLimit), item.BillingStatus);
             grid.DataSource = table;
             grid.ClearSelection(); if (rows.Count > 0) { grid.Rows[0].Selected = true; SelectFromGrid(); } else PopulateEditor(null);
         }
@@ -151,30 +151,31 @@ namespace PrintCraftCrm.Forms.SuperAdmin
         {
             selected = null;
             var branchOption = branches.FirstOrDefault(item => item.BranchId == branchId);
-            subscriptionCaption.Text = "Create subscription for " + (branchOption == null ? "selected branch" : branchOption.BranchName) + ".";
+            subscriptionCaption.Text = "Create or update the company subscription for " + (branchOption == null ? "selected tenant" : branchOption.BranchName) + ".";
             branch.SelectedValue = branchId;
             if (plan.Items.Count > 0) plan.SelectedIndex = 0;
-            cycle.SelectedItem = "Monthly"; renewal.Value = DateTime.Today.AddMonths(1); status.SelectedItem = "Active"; UpdateSeatDefault();
+            UpdatePlanBillingDefaults(); status.SelectedItem = "Active"; UpdateSeatDefault();
         }
 
         private void PopulateEditor(SuperAdminSubscriptionDto record)
         {
-            selected = record; subscriptionCaption.Text = record == null ? "Create a subscription or select one to edit." : "SUB-" + record.SubscriptionId.ToString("D4", CultureInfo.InvariantCulture) + " · " + record.BranchName;
+            selected = record; subscriptionCaption.Text = record == null ? "Select a tenant company to create its subscription." : "SUB-" + record.SubscriptionId.ToString("D4", CultureInfo.InvariantCulture) + " · " + record.BranchName;
             if (record == null)
             {
-                if (branch.Items.Count > 0) branch.SelectedIndex = 0; if (plan.Items.Count > 0) plan.SelectedIndex = 0; cycle.SelectedItem = "Monthly"; seats.Text = "e.g., 8"; seats.ForeColor = Muted; renewal.Value = DateTime.Today.AddMonths(1); status.SelectedItem = "Active";
+                if (branch.Items.Count > 0) branch.SelectedIndex = 0; if (plan.Items.Count > 0) plan.SelectedIndex = 0; UpdatePlanBillingDefaults(); seats.Text = "30"; seats.ForeColor = Muted; status.SelectedItem = "Active";
                 return;
             }
-            branch.SelectedValue = record.BranchId; plan.SelectedValue = record.PlanTier; cycle.SelectedItem = record.BillingCycle; seats.Text = record.SeatLimit.ToString(CultureInfo.InvariantCulture); renewal.Value = record.RenewalDate.HasValue ? record.RenewalDate.Value : DateTime.Today; status.SelectedItem = record.BillingStatus;
+            branch.SelectedValue = record.BranchId; plan.SelectedValue = record.PlanTier; cycle.SelectedItem = BillingCycleForPlan(record.PlanTier) ?? record.BillingCycle; seats.Text = SeatLimitDisplay(record.SeatLimit); renewal.Value = record.RenewalDate.HasValue ? record.RenewalDate.Value : DateTime.Today; status.SelectedItem = record.BillingStatus;
         }
 
         private void SaveSubscription()
         {
-            if (branch.SelectedValue == null || plan.SelectedValue == null || !int.TryParse(InputValue(seats, "e.g., 8"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var seatLimit) || seatLimit < 1)
-            { MessageBox.Show(this, "Choose a branch and plan, and enter a positive seat limit.", "Validation", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            var selectedPlan = plans.FirstOrDefault(item => item.PlanTier == Convert.ToString(plan.SelectedValue));
+            if (branch.SelectedValue == null || selectedPlan == null)
+            { MessageBox.Show(this, "Choose a company and plan with a valid seat allocation.", "Validation", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
             try
             {
-                repository.SaveSuperAdminSubscription(selected == null ? 0 : selected.SubscriptionId, Convert.ToInt32(branch.SelectedValue), Convert.ToString(plan.SelectedValue), Convert.ToString(cycle.SelectedItem), seatLimit, Convert.ToString(status.SelectedItem), renewal.Value.Date, Username);
+                repository.SaveSuperAdminSubscription(selected == null ? 0 : selected.SubscriptionId, Convert.ToInt32(branch.SelectedValue), selectedPlan.PlanTier, Convert.ToString(cycle.SelectedItem), selectedPlan.SeatLimit, Convert.ToString(status.SelectedItem), renewal.Value.Date, Username);
                 LoadData();
             }
             catch (Exception exception) { ShowPageError("The subscription could not be saved.", exception); }
@@ -210,28 +211,30 @@ namespace PrintCraftCrm.Forms.SuperAdmin
                 shell.RowStyles.Add(new RowStyle(SizeType.Absolute, 48F)); shell.RowStyles.Add(new RowStyle(SizeType.Percent, 100F)); shell.RowStyles.Add(new RowStyle(SizeType.Absolute, 62F));
                 var heading = new Label { Text = "Add Subscription", Dock = DockStyle.Fill, ForeColor = Navy, Font = new Font("Segoe UI", 16F, FontStyle.Bold), Padding = new Padding(22, 7, 0, 0) };
                 var body = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = Color.White, Padding = new Padding(22, 8, 22, 8) };
-                AddDialogLabel(body, "Branch account *", 22, 16);
-                var branchBox = new ComboBox { Location = new Point(22, 38), Width = 250, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), DataSource = branches.Select(item => new BranchOption { BranchId = item.BranchId, Display = item.BranchName + " (" + item.BranchCode + ")" }).ToList(), DisplayMember = "Display", ValueMember = "BranchId" };
+                AddDialogLabel(body, "Company / tenant account *", 22, 16);
+                var branchBox = new ComboBox { Location = new Point(22, 38), Width = 250, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), DataSource = branches.Select(item => new BranchOption { BranchId = item.BranchId, Display = item.BranchName }).ToList(), DisplayMember = "Display", ValueMember = "BranchId" };
                 body.Controls.Add(branchBox);
                 AddDialogLabel(body, "Subscription plan *", 300, 16);
-                var planBox = new ComboBox { Location = new Point(300, 38), Width = 250, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), DataSource = availablePlans.Select(item => new PlanOption { PlanTier = item.PlanTier, Display = item.PlanTier + " — PHP " + item.MonthlyPrice.ToString("N0", CultureInfo.InvariantCulture) + "/mo (" + item.SeatLimit.ToString(CultureInfo.InvariantCulture) + " seats)" }).ToList(), DisplayMember = "Display", ValueMember = "PlanTier" };
+                var planBox = new ComboBox { Location = new Point(300, 38), Width = 250, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), DataSource = availablePlans.Select(item => new PlanOption { PlanTier = item.PlanTier, Display = item.PlanTier + " — PHP " + item.MonthlyPrice.ToString("N0", CultureInfo.InvariantCulture) + "/mo (" + SeatLimitDisplay(item.SeatLimit) + " seats)" }).ToList(), DisplayMember = "Display", ValueMember = "PlanTier" };
                 body.Controls.Add(planBox);
                 AddDialogLabel(body, "Billing cycle *", 22, 92);
-                var cycleBox = new ComboBox { Location = new Point(22, 114), Width = 250, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F) }; cycleBox.Items.AddRange(new object[] { "Monthly", "Annual" }); cycleBox.SelectedIndex = 0; body.Controls.Add(cycleBox);
-                AddDialogLabel(body, "Seat limit *", 300, 92);
-                var seatBox = new TextBox { Location = new Point(300, 114), Width = 250, Height = 30, Font = new Font("Segoe UI", 9F), BorderStyle = BorderStyle.FixedSingle }; SetPlaceholder(seatBox, "e.g., 8"); body.Controls.Add(seatBox);
+                var cycleBox = new ComboBox { Location = new Point(22, 114), Width = 250, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), Enabled = false }; cycleBox.Items.AddRange(new object[] { "1 Month", "6 Months", "1 Year" }); cycleBox.SelectedIndex = 0; body.Controls.Add(cycleBox);
+                AddDialogLabel(body, "Company seat limit *", 300, 92);
+                var seatBox = new TextBox { Location = new Point(300, 114), Width = 250, Height = 30, Font = new Font("Segoe UI", 9F), BorderStyle = BorderStyle.FixedSingle, ReadOnly = true }; body.Controls.Add(seatBox);
                 AddDialogLabel(body, "Next renewal date *", 22, 168);
                 var renewalBox = new DateTimePicker { Location = new Point(22, 190), Width = 250, Height = 30, Format = DateTimePickerFormat.Custom, CustomFormat = "dd MMM yyyy", Font = new Font("Segoe UI", 9F), Value = DateTime.Today.AddMonths(1) }; body.Controls.Add(renewalBox);
                 AddDialogLabel(body, "Status *", 300, 168);
                 var statusBox = new ComboBox { Location = new Point(300, 190), Width = 250, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F) }; statusBox.Items.AddRange(new object[] { "Active", "Renewal due", "Paused" }); statusBox.SelectedIndex = 0; body.Controls.Add(statusBox);
                 var planDetails = new Label { Location = new Point(22, 244), Size = new Size(520, 36), ForeColor = Muted, Font = new Font("Segoe UI", 8.5F) }; body.Controls.Add(planDetails);
-                var branchNote = new Label { Text = "If the selected branch already has a subscription, its current assignment will be updated.", Location = new Point(22, 286), Size = new Size(520, 32), ForeColor = Muted, Font = new Font("Segoe UI", 8F) }; body.Controls.Add(branchNote);
+                var branchNote = new Label { Text = "Each tenant has one subscription shared by all branches and active users.", Location = new Point(22, 286), Size = new Size(520, 32), ForeColor = Muted, Font = new Font("Segoe UI", 8F) }; body.Controls.Add(branchNote);
                 Action updatePlanDetails = delegate
                 {
                     var selectedPlan = availablePlans.FirstOrDefault(item => item.PlanTier == Convert.ToString(planBox.SelectedValue));
                     if (selectedPlan == null) return;
-                    seatBox.Text = selectedPlan.SeatLimit.ToString(CultureInfo.InvariantCulture);
+                    seatBox.Text = SeatLimitDisplay(selectedPlan.SeatLimit);
                     planDetails.Text = selectedPlan.Description;
+                    cycleBox.SelectedItem = BillingCycleForPlan(selectedPlan.PlanTier) ?? "1 Month";
+                    renewalBox.Value = DateTime.Today.AddMonths(RenewalMonthsForPlan(selectedPlan.PlanTier, Convert.ToString(cycleBox.SelectedItem)));
                 };
                 planBox.SelectedIndexChanged += delegate { updatePlanDetails(); };
                 updatePlanDetails();
@@ -244,18 +247,18 @@ namespace PrintCraftCrm.Forms.SuperAdmin
                 create.Left = footer.ClientSize.Width - create.Width; create.Top = 13; cancel.Left = create.Left - cancel.Width - 10; cancel.Top = 13;
                 create.Click += delegate
                 {
-                    int seatLimit;
-                    if (branchBox.SelectedValue == null || planBox.SelectedValue == null || !int.TryParse(InputValue(seatBox, "e.g., 8"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seatLimit) || seatLimit < 1)
+                    var selectedPlan = availablePlans.FirstOrDefault(item => item.PlanTier == Convert.ToString(planBox.SelectedValue));
+                    if (branchBox.SelectedValue == null || selectedPlan == null)
                     {
-                        MessageBox.Show(dialog, "Choose a branch and plan, and enter a positive seat limit.", "Validation", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(dialog, "Choose a company and plan with a valid seat allocation.", "Validation", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
                     var branchId = Convert.ToInt32(branchBox.SelectedValue);
                     var existingSubscription = subscriptions.FirstOrDefault(item => item.BranchId == branchId);
-                    if (existingSubscription != null && MessageBox.Show(dialog, "This branch already has a subscription. Replace its current assignment?", "Update branch subscription", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                    if (existingSubscription != null && MessageBox.Show(dialog, "This company already has a subscription. Update its current plan?", "Update company subscription", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                     try
                     {
-                        repository.SaveSuperAdminSubscription(existingSubscription == null ? 0 : existingSubscription.SubscriptionId, branchId, Convert.ToString(planBox.SelectedValue), Convert.ToString(cycleBox.SelectedItem), seatLimit, Convert.ToString(statusBox.SelectedItem), renewalBox.Value.Date, Username);
+                        repository.SaveSuperAdminSubscription(existingSubscription == null ? 0 : existingSubscription.SubscriptionId, branchId, selectedPlan.PlanTier, Convert.ToString(cycleBox.SelectedItem), selectedPlan.SeatLimit, Convert.ToString(statusBox.SelectedItem), renewalBox.Value.Date, Username);
                         dialog.DialogResult = DialogResult.OK;
                         dialog.Close();
                     }
@@ -280,10 +283,11 @@ namespace PrintCraftCrm.Forms.SuperAdmin
                 var selector = new ComboBox { Location = new Point(20, 34), Width = 260, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), DataSource = editable, DisplayMember = "PlanTier", ValueMember = "PlanId" };
                 AddDialogLabel(body, "Plan", 20, 10); body.Controls.Add(selector);
                  var addPlan = ActionButton("+ Add Plan", true); addPlan.Location = new Point(300, 32); addPlan.Size = new Size(108, 34); addPlan.Click += delegate { if (ShowAddPlanDialog(dialog)) { dialog.DialogResult = DialogResult.OK; dialog.Close(); } }; body.Controls.Add(addPlan);
-                var price = Input(body, "Monthly Price (PHP) *", 20, 72, 270, "0.00", ""); var limit = Input(body, "Default Branch Seats *", 330, 72, 270, "e.g., 8", "");
+                 var price = Input(body, "Monthly Price (PHP) *", 20, 72, 270, "0.00", "");
+                 var limit = Input(body, "Default Company Seats *", 310, 72, 270, "e.g., 30", "");
                 var description = Input(body, "Plan Description *", 20, 150, 580, "Describe included workspace features...", "");
                 var active = new CheckBox { Text = "Plan available for new subscriptions", Location = new Point(20, 222), AutoSize = true, ForeColor = Navy }; body.Controls.Add(active);
-                Action loadPlan = delegate { var item = selector.SelectedItem as SuperAdminPlanDto; if (item == null) return; price.Text = item.MonthlyPrice.ToString("0.00", CultureInfo.InvariantCulture); limit.Text = item.SeatLimit.ToString(CultureInfo.InvariantCulture); description.Text = item.Description; active.Checked = item.IsActive; };
+                 Action loadPlan = delegate { var item = selector.SelectedItem as SuperAdminPlanDto; if (item == null) return; price.Text = item.MonthlyPrice.ToString("0.00", CultureInfo.InvariantCulture); limit.Text = SeatLimitDisplay(item.SeatLimit); limit.ReadOnly = item.PlanTier == "Starter" || item.PlanTier == "Growth" || item.PlanTier == "Enterprise"; description.Text = item.Description; active.Checked = item.IsActive; };
                 selector.SelectedIndexChanged += delegate { loadPlan(); }; loadPlan();
                 var footer = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(248, 250, 252), Padding = new Padding(16, 0, 22, 0) };
                 var cancel = ActionButton("Close", false); cancel.Size = new Size(90, 36); cancel.Click += delegate { dialog.Close(); };
@@ -293,10 +297,10 @@ namespace PrintCraftCrm.Forms.SuperAdmin
                 save.Left = footer.ClientSize.Width - save.Width; save.Top = 13; cancel.Left = save.Left - cancel.Width - 10; cancel.Top = 13;
                 save.Click += delegate
                 {
-                    var item = selector.SelectedItem as SuperAdminPlanDto; if (item == null) return;
-                    decimal monthlyPrice; int seatLimit;
-                    var descriptionValue = InputValue(description, "Describe included workspace features...");
-                    if (!decimal.TryParse(InputValue(price, "0.00"), NumberStyles.Number, CultureInfo.InvariantCulture, out monthlyPrice) || monthlyPrice < 0m || !int.TryParse(InputValue(limit, "e.g., 8"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seatLimit) || seatLimit < 1 || string.IsNullOrWhiteSpace(descriptionValue)) { MessageBox.Show(dialog, "Enter a valid plan price, seat limit, and description.", "Validation", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                     var item = selector.SelectedItem as SuperAdminPlanDto; if (item == null) return;
+                     decimal monthlyPrice; int seatLimit = item.SeatLimit;
+                     var descriptionValue = InputValue(description, "Describe included workspace features...");
+                     if (item.PlanTier != "Starter" && item.PlanTier != "Growth" && item.PlanTier != "Enterprise" && (!int.TryParse(InputValue(limit, "e.g., 30"), NumberStyles.Integer, CultureInfo.InvariantCulture, out seatLimit) || seatLimit < 1) || !decimal.TryParse(InputValue(price, "0.00"), NumberStyles.Number, CultureInfo.InvariantCulture, out monthlyPrice) || monthlyPrice < 0m || string.IsNullOrWhiteSpace(descriptionValue)) { MessageBox.Show(dialog, "Enter a valid plan price, seat limit, and description.", "Validation", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
                     try { repository.UpdateSuperAdminSubscriptionPlan(item.PlanId, monthlyPrice, seatLimit, descriptionValue, active.Checked, Username); dialog.DialogResult = DialogResult.OK; dialog.Close(); }
                     catch (Exception exception) { ShowPageError("The plan could not be saved.", exception); }
                 };
@@ -346,11 +350,40 @@ namespace PrintCraftCrm.Forms.SuperAdmin
              }
          }
 
-        private void UpdateSeatDefault()
+        private void UpdatePlanBillingDefaults()
+        {
+            var tier = Convert.ToString(plan.SelectedValue);
+            var cycleValue = BillingCycleForPlan(tier);
+            if (cycleValue == null) return;
+            cycle.SelectedItem = cycleValue;
+            if (selected == null || !string.Equals(selected.PlanTier, tier, StringComparison.OrdinalIgnoreCase))
+                renewal.Value = DateTime.Today.AddMonths(RenewalMonthsForPlan(tier, cycleValue));
+        }
+
+        private static string BillingCycleForPlan(string planTier)
+        {
+            if (string.Equals(planTier, "Starter", StringComparison.OrdinalIgnoreCase)) return "1 Month";
+            if (string.Equals(planTier, "Growth", StringComparison.OrdinalIgnoreCase)) return "6 Months";
+            if (string.Equals(planTier, "Enterprise", StringComparison.OrdinalIgnoreCase)) return "1 Year";
+            return null;
+        }
+
+        private static int RenewalMonthsForPlan(string planTier, string billingCycle)
+        {
+            if (string.Equals(planTier, "Growth", StringComparison.OrdinalIgnoreCase)) return 6;
+            if (string.Equals(planTier, "Enterprise", StringComparison.OrdinalIgnoreCase)) return 12;
+            if (string.Equals(planTier, "Starter", StringComparison.OrdinalIgnoreCase)) return 1;
+            return string.Equals(billingCycle, "Annual", StringComparison.OrdinalIgnoreCase) || string.Equals(billingCycle, "1 Year", StringComparison.OrdinalIgnoreCase) ? 12
+                : string.Equals(billingCycle, "6 Months", StringComparison.OrdinalIgnoreCase) ? 6 : 1;
+        }
+
+         private void UpdateSeatDefault()
         {
             var chosen = plans.FirstOrDefault(item => item.PlanTier == Convert.ToString(plan.SelectedValue));
-            if (chosen != null && selected == null) seats.Text = chosen.SeatLimit.ToString(CultureInfo.InvariantCulture);
+             if (chosen != null && (selected == null || !string.Equals(selected.PlanTier, chosen.PlanTier, StringComparison.OrdinalIgnoreCase))) seats.Text = SeatLimitDisplay(chosen.SeatLimit);
         }
+
+         private static string SeatLimitDisplay(int seatLimit) { return seatLimit < 0 ? "Unlimited" : seatLimit.ToString(CultureInfo.InvariantCulture); }
 
         private static ComboBox AddBranchCombo(FlowLayoutPanel body) { var box = new ComboBox { Width = 290, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), Margin = new Padding(0, 1, 0, 7) }; body.Controls.Add(box); return box; }
         private static ComboBox AddPlanCombo(FlowLayoutPanel body) { var box = new ComboBox { Width = 290, Height = 30, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), Margin = new Padding(0, 1, 0, 7) }; body.Controls.Add(box); return box; }

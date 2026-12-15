@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Mvc;
+using PrintCraft.api.Services;
 
 namespace PrintCraft.api.Controllers.Admin;
 
@@ -13,14 +14,16 @@ public sealed class AdminAnalyticsController : AdminControllerBase
     {
         try
         {
-            if (toDate.Date < fromDate.Date) return BadRequest(new { error = "The end date must be on or after the start date." });
+            await using var actor = await OpenAdminContextAsync(adminUserId, cancellationToken);
+            var canUseBusinessIntelligence = await SubscriptionFeatureAccess.CanUseBusinessIntelligenceAsync(actor.Connection, null, null, cancellationToken);
+            var from = canUseBusinessIntelligence ? fromDate.Date : DateTime.Today.AddMonths(-1);
+            var effectiveToDate = canUseBusinessIntelligence ? toDate.Date : DateTime.Today;
+            if (effectiveToDate < from) return BadRequest(new { error = "The end date must be on or after the start date." });
 
-            var from = fromDate.Date;
-            var to = toDate.Date.AddDays(1);
+            var to = effectiveToDate.AddDays(1);
             var previousFrom = from.AddDays(-Math.Max(1, (to - from).Days));
             var previousTo = from;
             var selectedBranch = branchName ?? string.Empty;
-            await using var actor = await OpenAdminContextAsync(adminUserId, cancellationToken);
             var summaryArguments = new (string Name, object? Value)[]
             {
                 ("@BranchName", selectedBranch), ("@FromDate", from), ("@ToDate", to),

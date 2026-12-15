@@ -1,6 +1,8 @@
+using System.Collections.Generic;
 using System.Globalization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
+using PrintCraft.api.Services;
 
 namespace PrintCraft.api.Controllers.Admin;
 
@@ -52,7 +54,19 @@ public sealed class AdminBranchesController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(request.AdminUserId, cancellationToken);
-            await using var transaction = (SqlTransaction)await actor.Connection.BeginTransactionAsync(cancellationToken);
+            await using var transaction = (SqlTransaction)await actor.Connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+            if (request.Id == 0 || Text(request, "Status") == "Active")
+            {
+                await using var activeCount = new SqlCommand("SELECT COUNT(1) FROM dbo.Branches WHERE Status=N'Active' AND BranchId<>@Id;", actor.Connection, transaction);
+                activeCount.Parameters.AddWithValue("@Id", request.Id);
+                if (request.Id == 0 || Convert.ToInt32(await activeCount.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > 0)
+                {
+                    await using var planCommand = new SqlCommand("SELECT TOP(1) PlanTier FROM dbo.Subscriptions WHERE BillingStatus=N'Active' AND RenewalDate>=CONVERT(date,GETDATE()) ORDER BY RenewalDate DESC,SubscriptionId DESC;", actor.Connection, transaction);
+                    var planTier = Convert.ToString(await planCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+                    if (!string.Equals(planTier, "Enterprise", StringComparison.OrdinalIgnoreCase))
+                        return BadRequest(new { error = "The active subscription allows one branch. Upgrade to Enterprise to activate additional branches." });
+                }
+            }
             await using var managerCommand = new SqlCommand("SELECT TOP(1) u.UserId FROM dbo.Users u INNER JOIN dbo.StaffUsers s ON s.Username=u.Username WHERE u.FullName=@Manager AND u.Role=N'BranchManager' AND u.IsActive=1 AND s.RoleName=N'Manager' AND s.IsActive=1", actor.Connection, transaction);
             managerCommand.Parameters.AddWithValue("@Manager", managerName);
             var managerValue = await managerCommand.ExecuteScalarAsync(cancellationToken);
@@ -106,26 +120,12 @@ public sealed class AdminBranchesController : AdminControllerBase
             if (result == null || result == DBNull.Value) return NotFound(new { error = "The selected branch no longer exists." });
             var branchId = Convert.ToInt32(result, CultureInfo.InvariantCulture);
 
-            if (branchStatus != "Active")
+            if (request.Id == 0)
             {
-                await ExecuteAsync(actor.Connection, transaction, "UPDATE dbo.Subscriptions SET BillingStatus=N'Paused' WHERE BranchId=@BranchId AND BillingStatus=N'Active'", cancellationToken, ("@BranchId", branchId));
-            }
-            else
-            {
-                await using var ensureSubscription = new SqlCommand(@"INSERT dbo.Subscriptions(BranchId,PlanTier,MonthlyFee,BillingStatus,RenewalDate,BillingCycle,SeatLimit)
-SELECT @BranchId,p.PlanTier,p.MonthlyPrice,N'Active',DATEADD(day,30,SYSUTCDATETIME()),N'Monthly',p.SeatLimit
-FROM dbo.SubscriptionPlans p
-WHERE p.PlanTier=N'Starter' AND p.IsActive=1
-AND NOT EXISTS(SELECT 1 FROM dbo.Subscriptions s WITH(UPDLOCK,HOLDLOCK) WHERE s.BranchId=@BranchId);", actor.Connection, transaction);
-                ensureSubscription.Parameters.AddWithValue("@BranchId", branchId);
-                var subscriptionCreated = await ensureSubscription.ExecuteNonQueryAsync(cancellationToken);
-                if (subscriptionCreated == 0)
-                {
-                    await using var hasSubscription = new SqlCommand("SELECT COUNT(1) FROM dbo.Subscriptions WHERE BranchId=@BranchId;", actor.Connection, transaction);
-                    hasSubscription.Parameters.AddWithValue("@BranchId", branchId);
-                    if (Convert.ToInt32(await hasSubscription.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 0)
-                        return BadRequest(new { error = "The active Starter subscription plan is unavailable for this new branch." });
-                }
+                await using var sourceBranch = new SqlCommand("SELECT TOP(1) BranchId FROM dbo.Branches WHERE BranchCode IN(N'MAIN',N'BR-B01',N'BR-C01') ORDER BY CASE WHEN BranchCode=N'MAIN' THEN 0 WHEN BranchCode=N'BR-B01' THEN 1 ELSE 2 END,BranchId;", actor.Connection, transaction);
+                var sourceBranchValue = await sourceBranch.ExecuteScalarAsync(cancellationToken);
+                if (sourceBranchValue == null || sourceBranchValue == DBNull.Value) throw new InvalidOperationException("The tenant primary branch is unavailable for stock initialization.");
+                await InitializeNewBranchInventoryAsync(actor.Connection, transaction, branchId, Convert.ToInt32(sourceBranchValue, CultureInfo.InvariantCulture), actor.Username, cancellationToken);
             }
 
             if (previousManagerId > 0 && previousManagerId != managerId)
@@ -138,26 +138,95 @@ AND NOT EXISTS(SELECT 1 FROM dbo.Subscriptions s WITH(UPDLOCK,HOLDLOCK) WHERE s.
             await using var assignManager = new SqlCommand("UPDATE dbo.Users SET BranchId=@BranchId WHERE UserId=@UserId AND Role=N'BranchManager' AND IsActive=1", actor.Connection, transaction);
             assignManager.Parameters.AddWithValue("@BranchId", branchId);
             assignManager.Parameters.AddWithValue("@UserId", managerId);
-            if (branchStatus == "Active" && previousManagerId != managerId)
-            {
-                await using var seatCheck = new SqlCommand(@"SELECT s.SeatLimit,
- (SELECT COUNT(1) FROM dbo.Users u WHERE u.BranchId=@BranchId AND u.IsActive=1 AND u.UserId<>@ManagerId) ActiveUsers
-FROM dbo.Subscriptions s WITH(UPDLOCK,HOLDLOCK)
-WHERE s.BranchId=@BranchId AND s.BillingStatus=N'Active' AND s.RenewalDate>=CONVERT(date,SYSUTCDATETIME());", actor.Connection, transaction);
-                seatCheck.Parameters.AddWithValue("@BranchId", branchId);
-                seatCheck.Parameters.AddWithValue("@ManagerId", managerId);
-                using (var seatReader = await seatCheck.ExecuteReaderAsync(cancellationToken))
-                {
-                    if (!await seatReader.ReadAsync(cancellationToken)) return BadRequest(new { error = "The branch needs an active subscription before a manager can be assigned." });
-                    if (seatReader.GetInt32(1) >= seatReader.GetInt32(0)) return BadRequest(new { error = "The branch subscription seat limit has been reached." });
-                }
-            }
             if (await assignManager.ExecuteNonQueryAsync(cancellationToken) != 1) return BadRequest(new { error = "The selected Branch Manager account is no longer active." });
+            await using (var assignStaffBranch = new SqlCommand("UPDATE s SET BranchId=@BranchId FROM dbo.StaffUsers s INNER JOIN dbo.Users u ON u.Username=s.Username WHERE u.UserId=@UserId AND u.Role=N'BranchManager' AND u.IsActive=1;", actor.Connection, transaction))
+            {
+                assignStaffBranch.Parameters.AddWithValue("@BranchId", branchId);
+                assignStaffBranch.Parameters.AddWithValue("@UserId", managerId);
+                await assignStaffBranch.ExecuteNonQueryAsync(cancellationToken);
+            }
             await AuditAsync(actor.Connection, transaction, actor, "Manage Branches", request.Id == 0 ? "Branch created" : "Branch updated", cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return Ok(new { saved = true, id = branchId });
         }
         catch (Exception exception) { return ServiceError(exception, "Branch could not be saved"); }
+    }
+
+    private static async Task InitializeNewBranchInventoryAsync(SqlConnection connection, SqlTransaction transaction, int branchId, int sourceBranchId, string username, CancellationToken cancellationToken)
+    {
+        var materials = new List<BranchMaterialSeed>();
+        const string selectSql = @"SELECT MaterialCode,MaterialName,Category,UnitOfMeasure,UnitCost,QuantityOnHand,ReorderLevel,CurrentStock,
+COALESCE(NULLIF(Unit,N''),UnitOfMeasure),SupplierId
+FROM dbo.Materials WHERE BranchId=@BranchId AND IsActive=1 AND ISNULL(IsArchived,0)=0 ORDER BY MaterialId;";
+        await using (var select = new SqlCommand(selectSql, connection, transaction))
+        {
+            select.Parameters.AddWithValue("@BranchId", sourceBranchId);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                materials.Add(new BranchMaterialSeed
+                {
+                    Code = reader.IsDBNull(0) ? string.Empty : reader.GetString(0),
+                    Name = reader.IsDBNull(1) ? string.Empty : reader.GetString(1),
+                    Category = reader.IsDBNull(2) ? string.Empty : reader.GetString(2),
+                    UnitOfMeasure = reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                    UnitCost = reader.IsDBNull(4) ? 0m : reader.GetDecimal(4),
+                    QuantityOnHand = reader.IsDBNull(5) ? 0m : reader.GetDecimal(5),
+                    ReorderLevel = reader.IsDBNull(6) ? 0m : reader.GetDecimal(6),
+                    CurrentStock = reader.IsDBNull(7) ? 0m : reader.GetDecimal(7),
+                    Unit = reader.IsDBNull(8) ? string.Empty : reader.GetString(8),
+                    SupplierId = reader.IsDBNull(9) ? null : reader.GetInt32(9)
+                });
+            }
+        }
+        if (materials.Count == 0) throw new InvalidOperationException("The primary branch has no active materials to initialize stock for the new branch.");
+
+        foreach (var material in materials)
+        {
+            var suffix = "-B" + branchId.ToString(CultureInfo.InvariantCulture);
+            var sourceCode = string.IsNullOrWhiteSpace(material.Code) ? "MATERIAL" : material.Code;
+            var materialCode = (sourceCode.Length + suffix.Length <= 50 ? sourceCode : sourceCode[..(50 - suffix.Length)]) + suffix;
+            var openingQuantity = material.CurrentStock > 0m ? material.CurrentStock
+                : material.QuantityOnHand > 0m ? material.QuantityOnHand
+                : material.ReorderLevel > 0m ? material.ReorderLevel : 1m;
+
+            int materialId;
+            const string insertMaterialSql = @"INSERT dbo.Materials
+(MaterialCode,MaterialName,Category,UnitOfMeasure,UnitCost,QuantityOnHand,ReorderLevel,IsActive,LastUpdatedAt,BranchId,CurrentStock,Unit,SupplierId)
+OUTPUT INSERTED.MaterialId
+VALUES(@Code,@Name,@Category,@UnitOfMeasure,@UnitCost,0,@ReorderLevel,1,SYSUTCDATETIME(),@BranchId,0,@Unit,@SupplierId);";
+            await using (var insertMaterial = new SqlCommand(insertMaterialSql, connection, transaction))
+            {
+                insertMaterial.Parameters.AddWithValue("@Code", materialCode);
+                insertMaterial.Parameters.AddWithValue("@Name", material.Name);
+                insertMaterial.Parameters.AddWithValue("@Category", material.Category);
+                insertMaterial.Parameters.AddWithValue("@UnitOfMeasure", material.UnitOfMeasure);
+                insertMaterial.Parameters.Add("@UnitCost", System.Data.SqlDbType.Decimal).Value = material.UnitCost;
+                insertMaterial.Parameters.Add("@ReorderLevel", System.Data.SqlDbType.Decimal).Value = material.ReorderLevel;
+                insertMaterial.Parameters.AddWithValue("@BranchId", branchId);
+                insertMaterial.Parameters.AddWithValue("@Unit", material.Unit);
+                insertMaterial.Parameters.Add("@SupplierId", System.Data.SqlDbType.Int).Value = material.SupplierId.HasValue ? (object)material.SupplierId.Value : DBNull.Value;
+                materialId = Convert.ToInt32(await insertMaterial.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+            }
+
+            await MaterialStockLedger.ReceiveAsync(connection, transaction, branchId, materialId, openingQuantity,
+                material.UnitCost, "OPEN-BR-" + branchId.ToString(CultureInfo.InvariantCulture) + "-" + materialId.ToString(CultureInfo.InvariantCulture),
+                "Primary branch opening balance", null, username, "BRANCH-SETUP", "Opening FIFO stock initialized from the primary branch.", cancellationToken);
+        }
+    }
+
+    private sealed class BranchMaterialSeed
+    {
+        public string Code { get; set; } = string.Empty;
+        public string Name { get; set; } = string.Empty;
+        public string Category { get; set; } = string.Empty;
+        public string UnitOfMeasure { get; set; } = string.Empty;
+        public decimal UnitCost { get; set; }
+        public decimal QuantityOnHand { get; set; }
+        public decimal ReorderLevel { get; set; }
+        public decimal CurrentStock { get; set; }
+        public string Unit { get; set; } = string.Empty;
+        public int? SupplierId { get; set; }
     }
 
     [HttpPost("{id:int}")]

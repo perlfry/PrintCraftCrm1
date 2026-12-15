@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using System.Globalization;
+using PrintCraft.api.Services;
 
 namespace PrintCraft.api.Controllers.Admin;
 
@@ -16,6 +17,7 @@ public sealed class AdminLoyaltyProgramController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(adminUserId, cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseActionsAsync(actor.Connection, null, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Loyalty features require a Growth or Enterprise subscription." });
             await ExpireRewardsAsync(actor.Connection, null, cancellationToken);
             var sql = tab == "Client leaderboard"
                 ? "SELECT TOP(100) ROW_NUMBER() OVER(ORDER BY c.LoyaltyPoints DESC,c.ClientCode) Rank,c.ClientCode,LTRIM(RTRIM(CONCAT(c.FirstName,N' ',NULLIF(c.MiddleName,N''),N' ',c.LastName))) ClientName,COALESCE(assigned.TierName,earned.TierName,N'Standard') TierCode,c.LoyaltyPoints AvailablePoints FROM dbo.Clients c OUTER APPLY(SELECT TOP(1) t.TierName FROM dbo.ClientTiers t WHERE t.TierId=c.TierId AND t.IsActive=1) assigned OUTER APPLY(SELECT TOP(1) t.TierName FROM dbo.ClientTiers t WHERE t.IsActive=1 AND t.MinAnnualSpend<=ISNULL(c.LifetimeSpend,0) ORDER BY t.MinAnnualSpend DESC,t.TierId DESC) earned WHERE c.IsActive=1 ORDER BY c.LoyaltyPoints DESC,c.ClientCode"
@@ -40,6 +42,7 @@ public sealed class AdminLoyaltyProgramController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(request.AdminUserId, cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseActionsAsync(actor.Connection, null, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Loyalty features require a Growth or Enterprise subscription." });
             await using var transaction = (SqlTransaction)await actor.Connection.BeginTransactionAsync(cancellationToken);
             await ExpireRewardsAsync(actor.Connection, transaction, cancellationToken);
             var sql = request.Id == 0
@@ -78,6 +81,7 @@ public sealed class AdminLoyaltyProgramController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(adminUserId, cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseActionsAsync(actor.Connection, null, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Loyalty features require a Growth or Enterprise subscription." });
             if (id <= 0) return BadRequest(new { error = "A valid loyalty tier ID is required." });
             await using var transaction = (SqlTransaction)await actor.Connection.BeginTransactionAsync(cancellationToken);
             var affected = await ExecuteAsync(actor.Connection, transaction, "UPDATE dbo.LoyaltyTiers SET IsActive=0 WHERE LoyaltyTierId=@Id", cancellationToken, ("@Id", id));

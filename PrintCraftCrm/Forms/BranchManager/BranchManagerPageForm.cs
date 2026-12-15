@@ -10,6 +10,7 @@ using System.Net;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 
 namespace PrintCraftCrm.Forms.BranchManager
 {
@@ -255,7 +256,11 @@ namespace PrintCraftCrm.Forms.BranchManager
             left.Controls.Add(new Label { Text = "MANAGEMENT", Dock = DockStyle.Fill, ForeColor = Muted, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Padding = new Padding(16, 8, 0, 8), TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false, BackColor = Navy, Margin = Padding.Empty }, 0, 1);
             var nav = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = Navy, Padding = new Padding(8, 0, 8, 0), Margin = Padding.Empty };
             string[] names = { "Dashboard", "Staff & Performance", "Material Stock", "Machine Downtime", "Voids & Refunds", "Feedback Escalations", "Branch Analytics", "Branch Reports" };
-            foreach (var name in names) AddNavButton(nav, name, selectedPage == name);
+            foreach (var name in names)
+            {
+                if (!SubscriptionFeatureGate.CanUseBusinessIntelligence && (name == "Branch Analytics" || name == "Branch Reports")) continue;
+                AddNavButton(nav, name, selectedPage == name);
+            }
             nav.Resize += delegate { foreach (Control button in nav.Controls) button.Width = Math.Max(150, nav.ClientSize.Width - 16); };
             left.Controls.Add(nav, 0, 2);
             left.Controls.Add(new Label { Text = "PRINTCRAFT / BRANCH MANAGER\r\nManager workspace", Dock = DockStyle.Fill, ForeColor = Color.FromArgb(148, 163, 184), Font = new Font("Segoe UI", 8F), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(16, 0, 8, 0), UseMnemonic = false, BackColor = Navy, Margin = Padding.Empty }, 0, 3);
@@ -265,7 +270,7 @@ namespace PrintCraftCrm.Forms.BranchManager
             var top = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(20, 0, 20, 0), Margin = Padding.Empty };
             var badge = new BranchManagerBadge { Size = new Size(258, 38), Location = new Point(0, 13), Anchor = AnchorStyles.Top | AnchorStyles.Right };
             badge.Controls.Add(new Label { Text = (string.IsNullOrWhiteSpace(StaffName) ? Username : StaffName) + " · Branch Manager", Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent });
-            var signout = new Button { Text = "Sign Out", Size = new Size(88, 38), Location = new Point(0, 13), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
+            var signout = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 13), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false, TextAlign = ContentAlignment.MiddleCenter };
             signout.FlatAppearance.BorderColor = Border; signout.FlatAppearance.BorderSize = 1; signout.Click += delegate { SignOut(); };
             var date = new Label { Text = DateTime.Now.ToString("dddd, dd MMM yyyy").ToUpperInvariant() + "  |  PrintCraft - Branch Operations", AutoSize = true, ForeColor = Muted, Font = new Font("Segoe UI", 8.5F), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 23), UseMnemonic = false };
             top.Controls.Add(badge); top.Controls.Add(signout); top.Controls.Add(date);
@@ -286,6 +291,7 @@ namespace PrintCraftCrm.Forms.BranchManager
 
         private void NavigateTo(string destination)
         {
+            if ((destination == "Branch Analytics" || destination == "Branch Reports") && !SubscriptionFeatureGate.CanUseBusinessIntelligence) return;
             Type targetType = PageType(destination);
             if (targetType == null) return;
             foreach (Form form in Application.OpenForms.Cast<Form>().ToArray())

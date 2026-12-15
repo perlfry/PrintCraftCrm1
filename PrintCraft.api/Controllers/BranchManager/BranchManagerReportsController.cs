@@ -18,6 +18,7 @@ public sealed class BranchManagerReportsController : BranchManagerControllerBase
         try
         {
             await using var manager = await OpenManagerContextAsync(cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseBusinessIntelligenceAsync(manager.Connection, manager.BranchId, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Branch reports require a Growth or Enterprise subscription." });
             const string sql = @"SELECT TOP (20) LogId,Details,CreatedAt FROM dbo.AuditLogs
 WHERE BranchId=@BranchId AND Module=N'Reports' AND Action=N'Report Exported' ORDER BY CreatedAt DESC,LogId DESC;";
             await using var command = new SqlCommand(sql, manager.Connection);
@@ -49,6 +50,7 @@ WHERE BranchId=@BranchId AND Module=N'Reports' AND Action=N'Report Exported' ORD
             if (request.Title.Length > 100 || request.Reference.Length > 80 || request.FromDate.Length != 10 || request.ToDate.Length != 10)
                 return BadRequest(new { error = "The report metadata is invalid." });
             await using var manager = await OpenManagerContextAsync(cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseBusinessIntelligenceAsync(manager.Connection, manager.BranchId, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Branch reports require a Growth or Enterprise subscription." });
             var details = "Reference=" + request.Reference.Trim() + "; Title=" + request.Title.Trim() + "; Format=" + request.Format + "; SizeBytes=" + request.SizeBytes.ToString(CultureInfo.InvariantCulture) + "; FromDate=" + request.FromDate + "; ToDate=" + request.ToDate + "; CompareWith=" + request.CompareWith + "; IncludeSections=" + request.IncludeSections;
             await AuditLogger.LogAsync(manager.Connection, null, null, manager.BranchId, "Branch Manager", manager.Username, "Reports", "Report Exported", details, cancellationToken);
             return Ok(new { success = true });
@@ -64,6 +66,7 @@ WHERE BranchId=@BranchId AND Module=N'Reports' AND Action=N'Report Exported' ORD
             if (string.IsNullOrWhiteSpace(type)) return BadRequest(new { error = "Choose a report type." });
             if (toDate <= fromDate || (toDate - fromDate).TotalDays > 366) return BadRequest(new { error = "The report period must be valid and no longer than one year." });
             await using var manager = await OpenManagerContextAsync(cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseBusinessIntelligenceAsync(manager.Connection, manager.BranchId, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Branch reports require a Growth or Enterprise subscription." });
             var response = new BranchReportsResponse { BranchName = manager.BranchName };
             var comparison = string.IsNullOrWhiteSpace(compare) ? "Previous week" : compare.Trim();
             if (comparison != "Previous week" && comparison != "Previous month" && comparison != "Same period last year" && comparison != "No comparison") return BadRequest(new { error = "Choose a supported comparison period." });
@@ -86,6 +89,7 @@ WHERE BranchId=@BranchId AND Module=N'Reports' AND Action=N'Report Exported' ORD
         {
             if (request == null || string.IsNullOrWhiteSpace(request.Reference) || string.IsNullOrWhiteSpace(request.Title)) return BadRequest(new { error = "Report reference and title are required." });
             await using var manager = await OpenManagerContextAsync(cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseBusinessIntelligenceAsync(manager.Connection, manager.BranchId, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Branch reports require a Growth or Enterprise subscription." });
             await AuditLogger.LogAsync(manager.Connection, null, null, manager.BranchId, "Branch Manager", manager.Username, "Reports", "Report Printed", request.Reference + " | " + request.Title, cancellationToken); return Ok(new { success = true });
         }
         catch (Exception exception) { return ServiceError(exception, "Report print event could not be recorded"); }

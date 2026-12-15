@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
+using PrintCraft.api.Services;
 
 namespace PrintCraft.api.Controllers.Admin;
 
@@ -15,6 +16,7 @@ public sealed class AdminPromosDiscountsController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(adminUserId, cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseActionsAsync(actor.Connection, null, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Promotions require a Growth or Enterprise subscription." });
             await using (var expire = new SqlCommand("UPDATE dbo.Promos SET IsActive=0 WHERE IsActive=1 AND ((ExpiryDate IS NOT NULL AND ExpiryDate<CONVERT(date,GETDATE())) OR (UsageLimit IS NOT NULL AND UsedCount>=UsageLimit))", actor.Connection))
                 await expire.ExecuteNonQueryAsync(cancellationToken);
             const string sql = "SELECT p.PromoId,p.PromoCode,p.Description,p.RetentionReason,p.DiscountType,p.DiscountValue,p.DiscountPercent,p.MinOrderAmount,p.MinimumSpend,p.UsageLimit,p.UsedCount,p.StartDate,COALESCE(p.ExpiryDate,p.StartDate,p.CreatedAt) ExpiryDate,p.EligibleBranchId,b.BranchName EligibleBranch,p.IsActive,CASE WHEN (p.ExpiryDate IS NOT NULL AND p.ExpiryDate<CONVERT(date,GETDATE())) OR (p.UsageLimit IS NOT NULL AND p.UsedCount>=p.UsageLimit) THEN N'Expired' WHEN p.StartDate>GETDATE() THEN N'Scheduled' WHEN p.IsActive=0 THEN N'Inactive' ELSE N'Active' END Status,CASE WHEN p.DiscountType IN(N'Fixed',N'Fixed PHP') THEN N'PHP ' ELSE N'' END+FORMAT(p.DiscountValue,N'0.##',N'en-US')+CASE WHEN p.DiscountType IN(N'Fixed',N'Fixed PHP') THEN N'' ELSE N'%' END DiscountLabel,CONCAT(ISNULL(p.UsedCount,0),N' / ',COALESCE(CONVERT(NVARCHAR(20),p.UsageLimit),N'No limit')) UsageDisplay FROM dbo.Promos p LEFT JOIN dbo.Branches b ON b.BranchId=p.EligibleBranchId ORDER BY p.CreatedAt DESC,p.PromoCode";
@@ -44,6 +46,7 @@ public sealed class AdminPromosDiscountsController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(request.AdminUserId, cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseActionsAsync(actor.Connection, null, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Promotions require a Growth or Enterprise subscription." });
             await using var transaction = (SqlTransaction)await actor.Connection.BeginTransactionAsync(cancellationToken);
             if (discountType == "Fixed") discountType = "Fixed PHP";
             if (discountType == "Fixed Amount") discountType = "Fixed PHP";
@@ -82,6 +85,7 @@ public sealed class AdminPromosDiscountsController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(adminUserId, cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseActionsAsync(actor.Connection, null, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Promotions require a Growth or Enterprise subscription." });
             if (id <= 0) return BadRequest(new { error = "A valid promotion ID is required." });
             await using var transaction = (SqlTransaction)await actor.Connection.BeginTransactionAsync(cancellationToken);
             var affected = await ExecuteAsync(actor.Connection, transaction, "UPDATE dbo.Promos SET IsActive=0 WHERE PromoId=@Id", cancellationToken, ("@Id", id));

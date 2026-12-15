@@ -1,5 +1,6 @@
 using System.Globalization;
 using Microsoft.AspNetCore.Mvc;
+using PrintCraft.api.Services;
 
 namespace PrintCraft.api.Controllers.Admin;
 
@@ -15,6 +16,7 @@ public sealed class AdminExecutiveReportsController : AdminControllerBase
         try
         {
             await using var actor = await OpenAdminContextAsync(adminUserId, cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseBusinessIntelligenceAsync(actor.Connection, null, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Executive reports require a Growth or Enterprise subscription." });
             if (toDate.Date < fromDate.Date) return BadRequest(new { error = "The report end date must be on or after the start date." });
             int? branchId = null;
             if (!string.IsNullOrWhiteSpace(branchName))

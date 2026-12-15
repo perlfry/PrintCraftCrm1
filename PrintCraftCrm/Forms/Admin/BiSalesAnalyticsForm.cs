@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 
 namespace PrintCraftCrm.Forms.Admin
 {
@@ -19,7 +20,10 @@ namespace PrintCraftCrm.Forms.Admin
         private Dictionary<string, object> currentSummary;
         private Dictionary<string, DataTable> currentCharts = new Dictionary<string, DataTable>(StringComparer.OrdinalIgnoreCase);
 
-        public BiSalesAnalyticsForm(DataRow user, LoginForm loginForm) : base(user, loginForm, "BI & Sales Analytics") { BuildPage(); LoadBranches(); RefreshAnalytics(); }
+        public BiSalesAnalyticsForm(DataRow user, LoginForm loginForm) : base(user, loginForm, "BI & Sales Analytics")
+        {
+            BuildPage(); LoadBranches(); RefreshAnalytics();
+        }
 
         protected override void BuildPage()
         {
@@ -31,8 +35,11 @@ namespace PrintCraftCrm.Forms.Admin
             heading.Controls.Add(title); heading.Controls.Add(subtitle);
             var filters = new Panel { Size = new Size(426, 58), Anchor = AnchorStyles.Top | AnchorStyles.Right, BackColor = Canvas };
             branch = new ComboBox { Width = 158, Height = 36, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 8.5F), Location = new Point(0, 20) };
-            fromDate = new DateTimePicker { Width = 124, Height = 36, Format = DateTimePickerFormat.Short, Value = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1), Font = new Font("Segoe UI", 8.5F), Location = new Point(168, 20) };
+            fromDate = new DateTimePicker { Width = 124, Height = 36, Format = DateTimePickerFormat.Short, Value = SubscriptionFeatureGate.CanUseBusinessIntelligence ? new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1) : DateTime.Today.AddMonths(-1), Font = new Font("Segoe UI", 8.5F), Location = new Point(168, 20) };
             toDate = new DateTimePicker { Width = 124, Height = 36, Format = DateTimePickerFormat.Short, Value = DateTime.Today, Font = new Font("Segoe UI", 8.5F), Location = new Point(302, 20) };
+            fromDate.Enabled = true;
+            toDate.Enabled = true;
+            branch.Enabled = true;
             filters.Controls.Add(new Label { Text = "Branch", AutoSize = true, Location = new Point(0, 2), ForeColor = Muted, Font = new Font("Segoe UI", 7.5F, FontStyle.Bold) });
             filters.Controls.Add(new Label { Text = "From", AutoSize = true, Location = new Point(168, 2), ForeColor = Muted, Font = new Font("Segoe UI", 7.5F, FontStyle.Bold) });
             filters.Controls.Add(new Label { Text = "To", AutoSize = true, Location = new Point(302, 2), ForeColor = Muted, Font = new Font("Segoe UI", 7.5F, FontStyle.Bold) });

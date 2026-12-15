@@ -83,7 +83,7 @@ ORDER BY u.Role,s.FirstName,s.LastName;";
             await using var transaction = (SqlTransaction)await manager.Connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
             if (request.IsActive)
             {
-                var seatLimitError = await ReadSeatLimitErrorAsync(manager.Connection, transaction, manager.BranchId, cancellationToken);
+                var seatLimitError = await ReadSeatLimitErrorAsync(manager.Connection, transaction, cancellationToken);
                 if (seatLimitError != null) return Conflict(new { error = seatLimitError });
             }
             await using (var command = new SqlCommand("INSERT dbo.Users(Username,PasswordHash,FullName,BranchId,Role,IsActive,EmailAddress) VALUES(@Username,@Password,@FullName,@BranchId,@Role,@Active,@Email); INSERT dbo.StaffUsers(Username,PasswordHash,FirstName,MiddleName,LastName,RoleName,IsActive,IsArchived,IsOnShift,CreatedAt) VALUES(@Username,@Password,@First,NULL,@Last,@Role,@Active,0,@OnShift,SYSUTCDATETIME());", manager.Connection, transaction))
@@ -115,7 +115,7 @@ ORDER BY u.Role,s.FirstName,s.LastName;";
             }
             if (request.IsActive && !wasActive)
             {
-                var seatLimitError = await ReadSeatLimitErrorAsync(manager.Connection, transaction, manager.BranchId, cancellationToken);
+                var seatLimitError = await ReadSeatLimitErrorAsync(manager.Connection, transaction, cancellationToken);
                 if (seatLimitError != null) return Conflict(new { error = seatLimitError });
             }
             await using (var update = new SqlCommand("UPDATE u SET Username=@Username,FullName=LTRIM(RTRIM(CONCAT(@First,N' ',NULLIF(s.MiddleName,N''),N' ',@Last))),Role=@Role,IsActive=@Active,EmailAddress=@Email,PasswordHash=CASE WHEN @HasPassword=1 THEN @Password ELSE u.PasswordHash END FROM dbo.Users u INNER JOIN dbo.StaffUsers s ON s.Username=u.Username WHERE u.Username=@OldUsername AND u.BranchId=@BranchId; UPDATE dbo.StaffUsers SET Username=@Username,FirstName=@First,LastName=@Last,RoleName=@Role,IsActive=@Active,IsOnShift=CASE WHEN @Active=1 AND @OnShift=1 THEN 1 ELSE 0 END,PasswordHash=CASE WHEN @HasPassword=1 THEN @Password ELSE PasswordHash END WHERE StaffUserId=@Id;", manager.Connection, transaction))
@@ -146,7 +146,7 @@ ORDER BY u.Role,s.FirstName,s.LastName;";
             }
             if (request.IsActive && !wasActive)
             {
-                var seatLimitError = await ReadSeatLimitErrorAsync(manager.Connection, transaction, manager.BranchId, cancellationToken);
+                var seatLimitError = await ReadSeatLimitErrorAsync(manager.Connection, transaction, cancellationToken);
                 if (seatLimitError != null) return Conflict(new { error = seatLimitError });
             }
             await using (var command = new SqlCommand("UPDATE dbo.Users SET IsActive=@Active WHERE Username=@Username AND BranchId=@BranchId; UPDATE dbo.StaffUsers SET IsActive=@Active,IsOnShift=CASE WHEN @Active=1 THEN IsOnShift ELSE 0 END WHERE StaffUserId=@Id;", manager.Connection, transaction))
@@ -160,21 +160,20 @@ ORDER BY u.Role,s.FirstName,s.LastName;";
         catch (Exception exception) { return ServiceError(exception, "Branch staff status could not be changed"); }
     }
 
-    private static async Task<string?> ReadSeatLimitErrorAsync(SqlConnection connection, SqlTransaction transaction, int branchId, CancellationToken cancellationToken)
+    private static async Task<string?> ReadSeatLimitErrorAsync(SqlConnection connection, SqlTransaction transaction, CancellationToken cancellationToken)
     {
         int seatLimit;
-        await using (var subscription = new SqlCommand("SELECT TOP(1) SeatLimit FROM dbo.Subscriptions WITH(UPDLOCK,HOLDLOCK) WHERE BranchId=@BranchId AND BillingStatus=N'Active' AND RenewalDate>=CONVERT(date,GETDATE()) ORDER BY RenewalDate DESC,SubscriptionId DESC;", connection, transaction))
+        await using (var subscription = new SqlCommand("SELECT TOP(1) SeatLimit FROM dbo.Subscriptions WITH(UPDLOCK,HOLDLOCK) WHERE BillingStatus=N'Active' AND RenewalDate>=CONVERT(date,GETDATE()) ORDER BY RenewalDate DESC,SubscriptionId DESC;", connection, transaction))
         {
-            Add(subscription, "@BranchId", SqlDbType.Int, branchId);
             var value = await subscription.ExecuteScalarAsync(cancellationToken);
-            if (value == null || value == DBNull.Value) return "An active, unexpired branch subscription is required before staff seats can be assigned.";
+            if (value == null || value == DBNull.Value) return "An active, unexpired company subscription is required before staff seats can be assigned.";
             seatLimit = Convert.ToInt32(value, System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        await using var count = new SqlCommand("SELECT COUNT(1) FROM dbo.Users WITH(UPDLOCK,HOLDLOCK) WHERE BranchId=@BranchId AND IsActive=1;", connection, transaction);
-        Add(count, "@BranchId", SqlDbType.Int, branchId);
+        if (seatLimit < 0) return null;
+        await using var count = new SqlCommand("SELECT COUNT(1) FROM dbo.Users WITH(UPDLOCK,HOLDLOCK) WHERE IsActive=1 AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk');", connection, transaction);
         var activeSeats = Convert.ToInt32(await count.ExecuteScalarAsync(cancellationToken), System.Globalization.CultureInfo.InvariantCulture);
-        return activeSeats < seatLimit ? null : "The active subscription seat limit has been reached. Increase the branch seat limit or deactivate an account before adding or reactivating staff.";
+        return activeSeats < seatLimit ? null : "The company subscription seat limit has been reached. Upgrade the plan or deactivate an account before adding or reactivating staff.";
     }
 
     [HttpPut("{staffUserId:int}/archive")]

@@ -22,7 +22,7 @@ FROM dbo.StaffUsers s
 INNER JOIN dbo.Users u ON u.Username=s.Username
 INNER JOIN dbo.Branches b ON b.BranchId=u.BranchId
 WHERE s.StaffUserId=@StaffUserId AND s.IsActive=1 AND u.IsActive=1 AND b.Status=N'Active'
-AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BranchId=u.BranchId AND sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()))
+AND EXISTS(SELECT 1 FROM dbo.Subscriptions sub WHERE sub.BillingStatus=N'Active' AND sub.RenewalDate>=CONVERT(date,GETDATE()))
 AND s.RoleName IN(N'Front Desk',N'FrontDesk') AND u.Role IN(N'Front Desk',N'FrontDesk');";
         await using var command = transaction == null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
         command.Parameters.Add("@StaffUserId", SqlDbType.Int).Value = staffUserId;

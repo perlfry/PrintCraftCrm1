@@ -10,6 +10,7 @@ using System.Linq;
 using System.Text;
 using System.Windows.Forms;
 using System.Xml;
+using PrintCraftCrm.Data;
 
 namespace PrintCraftCrm.Forms.BranchManager
 {
@@ -32,6 +33,7 @@ namespace PrintCraftCrm.Forms.BranchManager
 
         public BranchManagerReportsForm(DataRow user, LoginForm loginForm) : base(user, loginForm, "Branch Reports")
         {
+            if (!SubscriptionFeatureGate.CanUseBusinessIntelligence) { PageHostPanel.Visible = false; return; }
             BuildPage();
             ApplyFilters();
             StartAutoRefresh(ApplyFilters, "The branch report could not be refreshed.");

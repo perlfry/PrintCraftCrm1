@@ -12,6 +12,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 using PrintCraftCrm.UI;
 
 namespace PrintCraftCrm.Forms.FrontDesk
@@ -37,9 +38,11 @@ namespace PrintCraftCrm.Forms.FrontDesk
         private DataGridView dashboardOrdersGrid;
         private Label dashboardQueueTitle;
         private Label dashboardQueueSubtitle;
-        private ComboBox dashboardDateFilter;
-        private string selectedDashboardPeriod = "Today";
-        private string activeKpiFilter = string.Empty;
+        private DateTimePicker dashboardFromDatePicker;
+        private DateTimePicker dashboardToDatePicker;
+        private DateTime dashboardFromDate = DateTime.Today;
+        private DateTime dashboardToDate = DateTime.Today;
+        private bool syncingDashboardDateRange;
         private bool dashboardRefreshInProgress;
         private bool dashboardRefreshRequested;
 
@@ -120,8 +123,10 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var topBar = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(20, 0, 20, 0), Margin = Padding.Empty };
             var operatorName = SaaSThemeHelper.FrontDeskTheme.GetOperatorName(user);
             var badge = new RoundedDashboardPanel { Size = new Size(258, 34), Radius = 18, FillColor = Color.FromArgb(30, 41, 59), BorderColor = Color.FromArgb(51, 65, 85), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 15) };
-            badge.Controls.Add(new Label { Text = operatorName + " · Front Desk", Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent, Tag = "FrontDeskOperatorBadge" });
-            var signOut = new Button { Text = "Sign Out", Size = new Size(110, 38), Location = new Point(0, 13), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false, TextAlign = ContentAlignment.MiddleCenter, Padding = Padding.Empty };
+            var lblUserBadge = new Label { Text = operatorName + " · Front Desk", Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, UseCompatibleTextRendering = false, BackColor = Color.Transparent };
+            SaaSThemeHelper.FrontDeskTheme.ProtectOperatorBadge(this, lblUserBadge);
+            badge.Controls.Add(lblUserBadge);
+            var signOut = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 14), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false, TextAlign = ContentAlignment.MiddleCenter, Padding = Padding.Empty };
             signOut.FlatAppearance.BorderColor = Color.FromArgb(203, 213, 225);
             signOut.FlatAppearance.BorderSize = 1;
             signOut.Click += delegate { SignOut(); };
@@ -396,7 +401,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             DashboardResponse data;
             try
             {
-                data = SendApiRequest<DashboardResponse>("GET", "api/frontdesk/dashboard?period=" + Uri.EscapeDataString(selectedDashboardPeriod), null);
+                data = SendApiRequest<DashboardResponse>("GET", DashboardDateRangeUrl(dashboardFromDate, dashboardToDate), null);
             }
             catch (Exception ex)
             {
@@ -414,14 +419,29 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var heading = new Panel { Dock = DockStyle.Fill, BackColor = Canvas, Margin = new Padding(0, 0, 0, 6) };
             heading.Controls.Add(new Label { Text = "WORKSPACE  /  DASHBOARD", AutoSize = true, Location = new Point(0, 0), ForeColor = Muted, Font = new Font("Segoe UI", 7.5F, FontStyle.Bold), UseMnemonic = false });
             heading.Controls.Add(new Label { Text = "Front Desk Overview", AutoSize = true, Location = new Point(0, 19), ForeColor = Color.FromArgb(30, 41, 59), Font = new Font("Segoe UI", 18F, FontStyle.Bold), UseMnemonic = false });
-            dashboardDateFilter = new ComboBox { Width = 160, Height = 36, DropDownStyle = ComboBoxStyle.DropDownList, Font = new Font("Segoe UI", 9F), Location = new Point(0, 14), Anchor = AnchorStyles.Top | AnchorStyles.Right };
-            dashboardDateFilter.Items.AddRange(new object[] { "Today", "Last 7 Days", "This Month", "All Time" });
-            dashboardDateFilter.SelectedItem = selectedDashboardPeriod;
-            dashboardDateFilter.SelectedIndexChanged += DashboardDateFilter_SelectedIndexChanged;
-            heading.Controls.Add(dashboardDateFilter);
-            heading.Resize += delegate { dashboardDateFilter.Left = heading.ClientSize.Width - dashboardDateFilter.Width; };
+            var dateFilters = new Panel { Width = 420, Height = 58, Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 4), BackColor = Canvas };
+            dateFilters.Controls.Add(new Label { Text = "From", AutoSize = true, Location = new Point(0, 0), ForeColor = Muted, Font = new Font("Segoe UI", 7.5F, FontStyle.Bold), UseMnemonic = false });
+            dashboardFromDatePicker = new DateTimePicker { Name = "dtpFrom", Width = 128, Height = 30, Format = DateTimePickerFormat.Short, Value = dashboardFromDate, Enabled = true, Font = new Font("Segoe UI", 9F), Location = new Point(0, 20) };
+            dateFilters.Controls.Add(dashboardFromDatePicker);
+            dateFilters.Controls.Add(new Label { Text = "To", AutoSize = true, Location = new Point(142, 0), ForeColor = Muted, Font = new Font("Segoe UI", 7.5F, FontStyle.Bold), UseMnemonic = false });
+            dashboardToDatePicker = new DateTimePicker { Name = "dtpTo", Width = 128, Height = 30, Format = DateTimePickerFormat.Short, Value = dashboardToDate, Enabled = true, Font = new Font("Segoe UI", 9F), Location = new Point(142, 20) };
+            dateFilters.Controls.Add(dashboardToDatePicker);
+            var resetDateRange = new LinkLabel { Text = "Reset / Today", AutoSize = true, Location = new Point(286, 28), LinkColor = Orange, ActiveLinkColor = Color.FromArgb(234, 88, 12), Font = new Font("Segoe UI", 8F, FontStyle.Bold), UseMnemonic = false, Cursor = Cursors.Hand };
+            resetDateRange.LinkClicked += delegate
+            {
+                syncingDashboardDateRange = true;
+                dashboardFromDatePicker.Value = dashboardToDatePicker.Value = DateTime.Today;
+                syncingDashboardDateRange = false;
+                dashboardFromDate = dashboardToDate = DateTime.Today;
+                _ = RefreshDashboardDataAsync();
+            };
+            dateFilters.Controls.Add(resetDateRange);
+            dashboardFromDatePicker.ValueChanged += DashboardDateRangeChanged;
+            dashboardToDatePicker.ValueChanged += DashboardDateRangeChanged;
+            heading.Controls.Add(dateFilters);
+            heading.Resize += delegate { dateFilters.Left = heading.ClientSize.Width - dateFilters.Width; };
             heading.PerformLayout();
-            dashboardDateFilter.Left = heading.ClientSize.Width - dashboardDateFilter.Width;
+            dateFilters.Left = heading.ClientSize.Width - dateFilters.Width;
             layout.Controls.Add(heading, 0, 0);
 
             var metrics = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, BackColor = Canvas, Padding = Padding.Empty, Margin = Padding.Empty };
@@ -437,10 +457,11 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var dangerFill = Color.FromArgb(254, 226, 226);
             var dangerText = Color.FromArgb(220, 38, 38);
             var pendingBadge = data.OverduePayments > 0 ? data.OverduePayments.ToString("N0", CultureInfo.CurrentCulture) + " overdue" : data.PendingPayments > 0 ? "Due" : "Clear";
-            metrics.Controls.Add(DashboardMetric("Active Tickets", data.ActiveTickets.ToString("N0", CultureInfo.CurrentCulture), activeTicketSummary, "▣", Blue, "active", data.ActiveTickets > 0 ? "Active" : "Clear", goodFill, goodText, Muted), 0, 0);
-            metrics.Controls.Add(DashboardMetric("Pending Payments", data.PendingPayments.ToString("N0", CultureInfo.CurrentCulture), data.PendingPayments > 0 ? "Action needed" : "All settled", "PHP", Orange, "payments", pendingBadge, data.OverduePayments > 0 ? dangerFill : data.PendingPayments > 0 ? warningFill : goodFill, data.OverduePayments > 0 ? dangerText : data.PendingPayments > 0 ? warningText : goodText, data.PendingPayments > 0 ? warningText : goodText), 1, 0);
-            metrics.Controls.Add(DashboardMetric("Ready for Pickup", data.ReadyForPickup.ToString("N0", CultureInfo.CurrentCulture), data.ReadyForPickup > 0 ? "Ready for collection" : "No orders awaiting collection", "◷", Blue, "ready", data.ReadyForPickup > 0 ? "Ready" : "Clear", data.ReadyForPickup > 0 ? goodFill : Color.FromArgb(241, 245, 249), data.ReadyForPickup > 0 ? goodText : Muted, data.ReadyForPickup > 0 ? goodText : Muted), 2, 0);
-            metrics.Controls.Add(DashboardMetric("Today's Revenue", "PHP " + data.TodaysRevenue.ToString("N2", CultureInfo.CurrentCulture), "Today's collections", string.Empty, Blue, "revenue", data.TodaysRevenue > 0m ? "Collected" : "No collection", data.TodaysRevenue > 0m ? goodFill : warningFill, data.TodaysRevenue > 0m ? goodText : warningText, Muted), 3, 0);
+            metrics.Controls.Add(DashboardMetric("Active Tickets", data.ActiveTickets.ToString("N0", CultureInfo.CurrentCulture), activeTicketSummary, "▣", Blue, "active", "Print Orders", data.ActiveTickets > 0 ? "Active" : "Clear", goodFill, goodText, Muted), 0, 0);
+            metrics.Controls.Add(DashboardMetric("Pending Payments", data.PendingPayments.ToString("N0", CultureInfo.CurrentCulture), data.PendingPayments > 0 ? "Action needed" : "All settled", "PHP", Orange, "payments", "Invoices & Payments", pendingBadge, data.OverduePayments > 0 ? dangerFill : data.PendingPayments > 0 ? warningFill : goodFill, data.OverduePayments > 0 ? dangerText : data.PendingPayments > 0 ? warningText : goodText, data.PendingPayments > 0 ? warningText : goodText), 1, 0);
+            metrics.Controls.Add(DashboardMetric("Clients", data.TotalClients.ToString("N0", CultureInfo.CurrentCulture), data.ActiveClientsInRange.ToString("N0", CultureInfo.CurrentCulture) + " active · " + data.NewClients.ToString("N0", CultureInfo.CurrentCulture) + " new in range", "♙", Blue, "clients", "Client Profiles", data.ActiveClients > 0 ? "Active" : "Clear", goodFill, goodText, Muted), 2, 0);
+            var feedbackBadge = data.OpenFeedbackCount > 0 ? "Open" : "Clear";
+            metrics.Controls.Add(DashboardMetric("Feedback Summary", data.TotalFeedbackCount.ToString("N0", CultureInfo.CurrentCulture), data.OpenFeedbackCount.ToString("N0", CultureInfo.CurrentCulture) + " Open · " + data.TotalFeedbackCount.ToString("N0", CultureInfo.CurrentCulture) + " Total", "✉", Blue, "feedback", "Feedback & Complaints", feedbackBadge, data.OpenFeedbackCount > 0 ? warningFill : goodFill, data.OpenFeedbackCount > 0 ? warningText : goodText, Muted), 3, 0);
             layout.Controls.Add(metrics, 0, 1);
 
             var middle = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Canvas, Padding = new Padding(0, 14, 0, 8), Margin = Padding.Empty };
@@ -467,12 +488,19 @@ namespace PrintCraftCrm.Forms.FrontDesk
             await RefreshDashboardDataAsync();
         }
 
-        private async void DashboardDateFilter_SelectedIndexChanged(object sender, EventArgs e)
+        private void DashboardDateRangeChanged(object sender, EventArgs e)
         {
-            var period = Convert.ToString(dashboardDateFilter.SelectedItem);
-            if (string.IsNullOrWhiteSpace(period) || period == selectedDashboardPeriod) return;
-            selectedDashboardPeriod = period;
-            await RefreshDashboardDataAsync();
+            if (syncingDashboardDateRange) return;
+            syncingDashboardDateRange = true;
+            if (dashboardFromDatePicker.Value.Date > dashboardToDatePicker.Value.Date)
+            {
+                if (ReferenceEquals(sender, dashboardFromDatePicker)) dashboardToDatePicker.Value = dashboardFromDatePicker.Value.Date;
+                else dashboardFromDatePicker.Value = dashboardToDatePicker.Value.Date;
+            }
+            syncingDashboardDateRange = false;
+            dashboardFromDate = dashboardFromDatePicker.Value.Date;
+            dashboardToDate = dashboardToDatePicker.Value.Date;
+            _ = RefreshDashboardDataAsync();
         }
 
         private async Task RefreshDashboardDataAsync()
@@ -486,10 +514,11 @@ namespace PrintCraftCrm.Forms.FrontDesk
             dashboardRefreshInProgress = true;
             try
             {
-                var period = selectedDashboardPeriod;
-                var data = await Task.Run(() => SendApiRequest<DashboardResponse>("GET", "api/frontdesk/dashboard?period=" + Uri.EscapeDataString(period), null));
+                var from = dashboardFromDate;
+                var to = dashboardToDate;
+                var data = await Task.Run(() => SendApiRequest<DashboardResponse>("GET", DashboardDateRangeUrl(from, to), null));
                 if (IsDisposed || !Visible) return;
-                if (period != selectedDashboardPeriod)
+                if (from != dashboardFromDate || to != dashboardToDate)
                 {
                     dashboardRefreshRequested = true;
                     return;
@@ -524,18 +553,15 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 ? (data.QueuedTickets ?? 0).ToString("N0", CultureInfo.CurrentCulture) + " Queued · " + (data.PrintingTickets ?? 0).ToString("N0", CultureInfo.CurrentCulture) + " Printing"
                 : data.ActiveTickets.ToString("N0", CultureInfo.CurrentCulture) + " active tickets";
             var pendingBadge = data.OverduePayments > 0 ? data.OverduePayments.ToString("N0", CultureInfo.CurrentCulture) + " overdue" : data.PendingPayments > 0 ? "Due" : "Clear";
+            var feedbackBadge = data.OpenFeedbackCount > 0 ? "Open" : "Clear";
 
             UpdateDashboardMetric("active", data.ActiveTickets.ToString("N0", CultureInfo.CurrentCulture), activeSummary, data.ActiveTickets > 0 ? "Active" : "Clear", goodFill, goodText, Muted);
             UpdateDashboardMetric("payments", data.PendingPayments.ToString("N0", CultureInfo.CurrentCulture), data.PendingPayments > 0 ? "Action needed" : "All settled", pendingBadge, data.OverduePayments > 0 ? dangerFill : data.PendingPayments > 0 ? warningFill : goodFill, data.OverduePayments > 0 ? dangerText : data.PendingPayments > 0 ? warningText : goodText, data.PendingPayments > 0 ? warningText : goodText);
-            UpdateDashboardMetric("ready", data.ReadyForPickup.ToString("N0", CultureInfo.CurrentCulture), data.ReadyForPickup > 0 ? "Ready for collection" : "No orders awaiting collection", data.ReadyForPickup > 0 ? "Ready" : "Clear", data.ReadyForPickup > 0 ? goodFill : Color.FromArgb(241, 245, 249), data.ReadyForPickup > 0 ? goodText : Muted, data.ReadyForPickup > 0 ? goodText : Muted);
-            var revenueTitle = selectedDashboardPeriod == "Today" ? "Today's Revenue" : selectedDashboardPeriod + " Revenue";
-            dashboardKpiCards["revenue"].Title.Text = revenueTitle;
-            UpdateDashboardMetric("revenue", "PHP " + data.TodaysRevenue.ToString("N2", CultureInfo.CurrentCulture), selectedDashboardPeriod + " collections", data.TodaysRevenue > 0m ? "Collected" : "No collection", data.TodaysRevenue > 0m ? goodFill : warningFill, data.TodaysRevenue > 0m ? goodText : warningText, Muted);
+            UpdateDashboardMetric("clients", data.TotalClients.ToString("N0", CultureInfo.CurrentCulture), data.ActiveClientsInRange.ToString("N0", CultureInfo.CurrentCulture) + " active · " + data.NewClients.ToString("N0", CultureInfo.CurrentCulture) + " new in range", data.ActiveClients > 0 ? "Active" : "Clear", goodFill, goodText, Muted);
+            UpdateDashboardMetric("feedback", data.TotalFeedbackCount.ToString("N0", CultureInfo.CurrentCulture), data.OpenFeedbackCount.ToString("N0", CultureInfo.CurrentCulture) + " Open · " + data.TotalFeedbackCount.ToString("N0", CultureInfo.CurrentCulture) + " Total", feedbackBadge, data.OpenFeedbackCount > 0 ? warningFill : goodFill, data.OpenFeedbackCount > 0 ? warningText : goodText, Muted);
             RefreshDashboardOrders(data.Orders);
-            if (!string.IsNullOrEmpty(activeKpiFilter) && dashboardOrdersView != null) dashboardOrdersView.RowFilter = KpiRowFilter(activeKpiFilter);
-            if (dashboardQueueTitle != null) dashboardQueueTitle.Text = selectedDashboardPeriod == "Today" ? "Today's order queue" : selectedDashboardPeriod + " order queue";
-            if (dashboardQueueSubtitle != null && string.IsNullOrEmpty(activeKpiFilter))
-                dashboardQueueSubtitle.Text = selectedDashboardPeriod == "Today" ? "Recent orders · select a KPI to filter" : selectedDashboardPeriod + " orders · select a KPI to filter";
+            if (dashboardQueueTitle != null) dashboardQueueTitle.Text = "Orders · " + DashboardDateRangeText(dashboardFromDate, dashboardToDate);
+            if (dashboardQueueSubtitle != null) dashboardQueueSubtitle.Text = "Live branch orders for the selected date range";
         }
 
         private void UpdateDashboardMetric(string key, string value, string detail, string badgeText, Color badgeFill, Color badgeFore, Color detailColor)
@@ -604,7 +630,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             }
         }
 
-        private Control DashboardMetric(string title, string value, string detail, string icon, Color accent, string filterKey, string badgeText, Color badgeFill, Color badgeFore, Color detailColor)
+        private Control DashboardMetric(string title, string value, string detail, string icon, Color accent, string key, string destination, string badgeText, Color badgeFill, Color badgeFore, Color detailColor)
         {
             var card = new RoundedDashboardPanel { Dock = DockStyle.Fill, Height = 116, Radius = 12, FillColor = Color.White, BorderColor = Border, Margin = new Padding(0, 0, 12, 0), Padding = new Padding(18, 14, 18, 14), Cursor = Cursors.Hand };
             int badgeWidth;
@@ -620,14 +646,14 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var metric = new DashboardKpiCard(card, titleLabel, valueLabel, detailLabel, badge);
             card.Resize += delegate { LayoutDashboardMetric(metric); };
             if (!string.IsNullOrEmpty(icon)) card.Controls.Add(new Label { Text = icon, AutoSize = true, Location = new Point(18, 60), ForeColor = Blue, Font = new Font("Segoe UI Symbol", 9F, FontStyle.Bold), BackColor = Color.Transparent, UseMnemonic = false });
-            dashboardKpiCards[filterKey] = metric;
-            MakeKpiCardClickable(card, filterKey);
+            dashboardKpiCards[key] = metric;
+            MakeKpiCardClickable(card, destination);
             return card;
         }
 
         private Control DashboardOrdersCard(DataTable data)
         {
-            var card = DashboardCard("Today's order queue", "Recent orders · select a KPI to filter", "View all orders  →", "Print Orders");
+            var card = DashboardCard("Orders in selected range", DashboardDateRangeText(dashboardFromDate, dashboardToDate), "View all orders  →", "Print Orders");
             var body = (TableLayoutPanel)card.Tag;
             var header = body.GetControlFromPosition(0, 0) as Panel;
             dashboardQueueTitle = header == null ? null : header.Controls.OfType<Label>().FirstOrDefault(label => label.Location.Y == 0);
@@ -893,13 +919,13 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 if (!string.IsNullOrWhiteSpace(column.HeaderText)) column.HeaderText = column.HeaderText.ToUpperInvariant();
         }
 
-        private void MakeKpiCardClickable(Panel card, string filterKey)
+        private void MakeKpiCardClickable(Panel card, string destination)
         {
             Action<bool> setHover = delegate(bool hovered)
             {
                 if (card.IsDisposed) return;
                 var rounded = card as RoundedDashboardPanel;
-                if (rounded != null) rounded.BorderColor = hovered ? ColorTranslator.FromHtml("#93C5FD") : activeKpiFilter == filterKey ? Orange : Border;
+                if (rounded != null) rounded.BorderColor = hovered ? ColorTranslator.FromHtml("#93C5FD") : Border;
                 card.Invalidate();
             };
             Action<Control> wire = null;
@@ -907,7 +933,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             {
                 if (control == null || control.IsDisposed) return;
                 control.Cursor = Cursors.Hand;
-                control.Click += delegate { ApplyKpiFilter(filterKey); };
+                control.Click += delegate { NavigateTo(destination); };
                 control.MouseEnter += delegate { setHover(true); };
                 control.MouseLeave += delegate { setHover(false); };
                 foreach (Control child in control.Controls) wire(child);
@@ -915,39 +941,16 @@ namespace PrintCraftCrm.Forms.FrontDesk
             wire(card);
         }
 
-        private void ApplyKpiFilter(string filterKey)
+        private static string DashboardDateRangeUrl(DateTime from, DateTime to)
         {
-            if (dashboardOrdersView == null) return;
-            activeKpiFilter = string.Equals(activeKpiFilter, filterKey, StringComparison.Ordinal) ? string.Empty : filterKey;
-            dashboardOrdersView.RowFilter = KpiRowFilter(activeKpiFilter);
-            foreach (var item in dashboardKpiCards)
-            {
-                var card = item.Value.Card as RoundedDashboardPanel;
-                if (card != null) card.BorderColor = item.Key == activeKpiFilter ? Orange : Border;
-                item.Value.Card.Invalidate();
-            }
-            if (dashboardQueueSubtitle != null)
-                dashboardQueueSubtitle.Text = string.IsNullOrEmpty(activeKpiFilter) ? selectedDashboardPeriod + " orders · select a KPI to filter" : "Filtered by " + (activeKpiFilter == "active" ? "active tickets" : activeKpiFilter == "payments" ? "pending payments" : activeKpiFilter == "ready" ? "ready for pickup" : selectedDashboardPeriod.ToLowerInvariant() + " revenue") + " · click again to clear";
+            return "api/frontdesk/dashboard?fromDate=" + Uri.EscapeDataString(from.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
+                + "&toDate=" + Uri.EscapeDataString(to.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
         }
 
-        private string KpiRowFilter(string filterKey)
+        private static string DashboardDateRangeText(DateTime from, DateTime to)
         {
-            if (filterKey == "active") return "[Status] <> 'Completed' AND [Status] NOT LIKE 'Archived|%'";
-            if (filterKey == "payments") return "[PaymentStatus] IN ('Unpaid','Partial','Pending','Overdue')";
-            if (filterKey == "ready") return "[Status] = 'Ready for Pickup'";
-            if (filterKey != "revenue") return string.Empty;
-            var filter = "[PaymentStatus] = 'Paid'";
-            DateTime? start = null;
-            DateTime? end = null;
-            var today = DateTime.Today;
-            if (selectedDashboardPeriod == "Today") { start = today; end = today.AddDays(1); }
-            else if (selectedDashboardPeriod == "Last 7 Days") { start = today.AddDays(-6); end = today.AddDays(1); }
-            else if (selectedDashboardPeriod == "This Month") { start = new DateTime(today.Year, today.Month, 1); end = start.Value.AddMonths(1); }
-            if (start.HasValue)
-            {
-                filter += " AND [LastPaidAt] >= #" + start.Value.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture) + "# AND [LastPaidAt] < #" + end.Value.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture) + "#";
-            }
-            return filter;
+            var start = from.ToString("dd MMM yyyy", CultureInfo.CurrentCulture);
+            return from.Date == to.Date ? start : start + " – " + to.ToString("dd MMM yyyy", CultureInfo.CurrentCulture);
         }
 
         private void WireClick(Control control, Action action)
@@ -1077,6 +1080,12 @@ namespace PrintCraftCrm.Forms.FrontDesk
             public decimal TodaysRevenue { get; set; }
             public int PendingEnquiryCount { get; set; }
             public int OpenComplaintCount { get; set; }
+            public int TotalClients { get; set; }
+            public int ActiveClients { get; set; }
+            public int NewClients { get; set; }
+            public int ActiveClientsInRange { get; set; }
+            public int OpenFeedbackCount { get; set; }
+            public int TotalFeedbackCount { get; set; }
             public List<DashboardOrder> Orders { get; set; } = new List<DashboardOrder>();
             public List<DashboardActivity> Activities { get; set; } = new List<DashboardActivity>();
         }

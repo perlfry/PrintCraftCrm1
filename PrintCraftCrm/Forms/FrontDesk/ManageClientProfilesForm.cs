@@ -12,6 +12,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 using PrintCraftCrm.Services;
 using PrintCraftCrm.UI;
 
@@ -32,6 +33,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
         private readonly DataRow currentUser;
         private readonly LoginForm loginForm;
         private readonly int companyId;
+        private readonly int staffUserId;
         private readonly System.Collections.Generic.List<Button> navigationButtons = new System.Collections.Generic.List<Button>();
         private Panel pageHostPanel;
         private DataGridView clientGrid;
@@ -87,6 +89,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             currentUser = user;
             this.loginForm = loginForm;
             companyId = GetCompanyId(user);
+            staffUserId = GetInt(user, "StaffUserId");
             AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Segoe UI", 9.5F);
             Text = "PrintCraft CRM | Front Desk";
@@ -147,8 +150,10 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var userBadgeTop = (64 - userBadgeHeight) / 2;
             var operatorName = SaaSThemeHelper.FrontDeskTheme.GetOperatorName(currentUser) + " · Front Desk";
             var operatorBadge = new BorderPanel { Size = new Size(258, userBadgeHeight), Radius = 18, BackColor = Color.FromArgb(30, 41, 59), BorderColor = Color.FromArgb(51, 65, 85), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, userBadgeTop) };
-            operatorBadge.Controls.Add(new Label { Text = operatorName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, Tag = "FrontDeskOperatorBadge" });
-            var signOut = new Button { Text = "Sign Out", Size = new Size(88, userBadgeHeight), Location = new Point(0, userBadgeTop), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand };
+            var lblUserBadge = new Label { Text = operatorName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false };
+            SaaSThemeHelper.FrontDeskTheme.ProtectOperatorBadge(this, lblUserBadge);
+            operatorBadge.Controls.Add(lblUserBadge);
+            var signOut = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 14), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
             signOut.FlatAppearance.BorderColor = Border;
             signOut.FlatAppearance.BorderSize = 1;
             signOut.Click += delegate { ReturnToLogin(); };
@@ -383,7 +388,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             clientGrid = new DataGridView { Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false, AutoGenerateColumns = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill, ScrollBars = ScrollBars.Both, SelectionMode = DataGridViewSelectionMode.FullRowSelect, MultiSelect = false, BackgroundColor = Color.White, BorderStyle = BorderStyle.None, RowHeadersVisible = false, EnableHeadersVisualStyles = false, ColumnHeadersHeight = 32, RowTemplate = { Height = 42 }, CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal, Margin = Padding.Empty };
             clientGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Client", DataPropertyName = "DisplayName", HeaderText = "CLIENT / CONTACT", FillWeight = 150, MinimumWidth = 150 });
             clientGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "ClientType", DataPropertyName = "ClientType", HeaderText = "TYPE", FillWeight = 70, MinimumWidth = 70 });
-            clientGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "TierName", DataPropertyName = "TierName", HeaderText = "CLIENT TIER", FillWeight = 75, MinimumWidth = 82 });
+            clientGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "TierName", DataPropertyName = "TierName", HeaderText = "CLIENT TIER", FillWeight = 75, MinimumWidth = 82, Visible = SubscriptionFeatureGate.CanUseActions });
             clientGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "LastOrder", DataPropertyName = "LastOrder", HeaderText = "LAST ORDER", FillWeight = 85, MinimumWidth = 78, DefaultCellStyle = { Format = "dd MMM yyyy" } });
             clientGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "OrderCount", DataPropertyName = "OrderCount", HeaderText = "ORDERS", FillWeight = 50, MinimumWidth = 56 });
             clientGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "ClientStatus", DataPropertyName = "ClientStatus", HeaderText = "STATUS", FillWeight = 60, MinimumWidth = 68 });
@@ -441,6 +446,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             clientProfilePhone = AddProfileDetail(details, "MOBILE NUMBER", "—");
             clientProfileAddress = AddProfileDetail(details, "BILLING ADDRESS", "—");
             clientProfileLoyalty = AddProfileDetail(details, "LOYALTY POINTS", "—");
+            if (clientProfileLoyalty.Parent != null) clientProfileLoyalty.Parent.Visible = SubscriptionFeatureGate.CanUseActions;
 
             var archiveHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
             clientArchiveButton = ActionButton("Archive profile", false);
@@ -680,8 +686,16 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     ConfigureClientEditorField(clientPoints, "Loyalty Points", 24, 236, 310);
                     ConfigureClientEditorField(clientAddress, "Billing Address *", 350, 236, 310);
                     ConfigureClientEditorField(clientTier, "Client Tier", 24, 308, 310);
+                    if (!SubscriptionFeatureGate.CanUseActions)
+                    {
+                        clientPoints.Visible = false;
+                        clientTier.Visible = false;
+                        if (clientPoints.Parent != null) clientPoints.Parent.Visible = false;
+                        if (clientTier.Parent != null) clientTier.Parent.Visible = false;
+                    }
                     foreach (Panel panel in fieldPanels)
-                        if (panel != null && (editing || panel != clientPoints.Parent)) card.Controls.Add(panel);
+                        if (panel != null && (editing || panel != clientPoints.Parent)
+                            && (SubscriptionFeatureGate.CanUseActions || panel != clientPoints.Parent && panel != clientTier.Parent)) card.Controls.Add(panel);
                     clientType.SelectedIndexChanged -= ClientTypeChanged;
                     clientType.SelectedIndexChanged += ClientTypeChanged;
                     UpdateCompanyNameAvailability();
@@ -844,6 +858,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             request.Accept = "application/json";
             request.ContentType = "application/json; charset=utf-8";
             request.Headers["X-Company-Id"] = companyId.ToString(CultureInfo.InvariantCulture);
+            request.Headers["X-Staff-User-Id"] = staffUserId.ToString(CultureInfo.InvariantCulture);
             request.Timeout = 20000;
             request.ReadWriteTimeout = 20000;
             if (body != null)

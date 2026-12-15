@@ -6,6 +6,7 @@ using System.Drawing.Printing;
 using System.Linq;
 using System.Text;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 
 namespace PrintCraftCrm.Forms.Admin
 {
@@ -30,6 +31,7 @@ namespace PrintCraftCrm.Forms.Admin
 
         public ExecutiveReportsForm(DataRow user, LoginForm loginForm) : base(user, loginForm, "Executive Reports")
         {
+            if (!SubscriptionFeatureGate.CanUseBusinessIntelligence) { PageHost.Visible = false; return; }
             BuildPage();
             LoadBranches();
             LoadReport();

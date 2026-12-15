@@ -1,6 +1,7 @@
 using System.Data;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
+using PrintCraft.api.Services;
 
 namespace PrintCraft.api.Controllers.BranchManager;
 
@@ -23,6 +24,7 @@ public sealed class BranchManagerAnalyticsController : BranchManagerControllerBa
 
             GetPeriod(period, out var from, out var to, out var previousFrom, out var previousTo);
             await using var manager = await OpenManagerContextAsync(cancellationToken);
+            if (!await SubscriptionFeatureAccess.CanUseBusinessIntelligenceAsync(manager.Connection, manager.BranchId, null, cancellationToken)) return StatusCode(StatusCodes.Status403Forbidden, new { error = "Branch analytics require a Growth or Enterprise subscription." });
             var response = new BranchAnalyticsResponse { BranchName = manager.BranchName };
 
             const string summarySql = @"SELECT

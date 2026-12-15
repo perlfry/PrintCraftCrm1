@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Globalization;
 using System.Linq;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 
 namespace PrintCraftCrm.Forms.BranchManager
 {
@@ -22,6 +23,7 @@ namespace PrintCraftCrm.Forms.BranchManager
 
         public BranchManagerAnalyticsForm(DataRow user, LoginForm loginForm) : base(user, loginForm, "Branch Analytics")
         {
+            if (!SubscriptionFeatureGate.CanUseBusinessIntelligence) { PageHostPanel.Visible = false; return; }
             BuildPage();
             LoadAnalytics();
             StartAutoRefresh(LoadAnalytics, "Branch sales analytics could not be refreshed.");
@@ -60,7 +62,9 @@ namespace PrintCraftCrm.Forms.BranchManager
             fields.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             fields.Controls.Add(FilterLabel("DATE FILTER"), 0, 0);
             fields.Controls.Add(FilterLabel("PRODUCT CATEGORY"), 1, 0);
-            dateRange = FilterCombo(new object[] { "Today", "This Week", "This Month", "This Year" });
+            dateRange = FilterCombo(SubscriptionFeatureGate.CanUseBusinessIntelligence
+                ? new object[] { "Today", "This Week", "This Month", "This Year" }
+                : new object[] { "Today", "This Week", "This Month" });
             dateRange.SelectedItem = "This Week";
             category = FilterCombo(new object[] { "All Products" });
             category.SelectedIndex = 0;
@@ -486,6 +490,7 @@ namespace PrintCraftCrm.Forms.BranchManager
 
         private void OpenKpiDrilldown(int index)
         {
+            if (!SubscriptionFeatureGate.CanUseBusinessIntelligence) return;
             if (analytics == null) return;
             if (index == 0) ShowDrilldown("Total Period Revenue", "Revenue from paid branch transactions, compared with the previous period.", analytics.SalesTransactions, analytics.TotalRevenue, analytics.PreviousRevenue, "Branch revenue · " + ChangePercent(analytics.TotalRevenue, analytics.PreviousRevenue));
             else if (index == 1) ShowDrilldown("Total Orders Volume", "Completed ticket volume and average daily order count.", analytics.SalesTransactions, analytics.TotalOrderCount, analytics.PreviousOrderCount, "Orders · " + analytics.AverageDailyOrders.ToString("N1", CultureInfo.CurrentCulture) + " average per day");

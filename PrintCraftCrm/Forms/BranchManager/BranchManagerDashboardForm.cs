@@ -3,6 +3,7 @@ using System.Data;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 using PrintCraftCrm.UI;
 
 namespace PrintCraftCrm.Forms.BranchManager
@@ -58,8 +59,13 @@ namespace PrintCraftCrm.Forms.BranchManager
             };
             dateFilters.Controls.Add(resetDateRange);
             var today = DateTime.Today;
-            fromDate.Value = today.AddDays(-(((int)today.DayOfWeek + 6) % 7));
+            fromDate.Value = PrintCraftCrm.Data.SubscriptionFeatureGate.CanUseBusinessIntelligence
+                ? today.AddDays(-(((int)today.DayOfWeek + 6) % 7))
+                : new DateTime(today.Year, today.Month, 1);
             toDate.Value = today;
+            fromDate.Enabled = true;
+            toDate.Enabled = true;
+            resetDateRange.Enabled = true;
             fromDate.ValueChanged += DateRangeChanged;
             toDate.ValueChanged += DateRangeChanged;
             heading.Controls.Add(dateFilters);
@@ -187,6 +193,18 @@ namespace PrintCraftCrm.Forms.BranchManager
 
         private void OpenMetric(int index)
         {
+            if (!SubscriptionFeatureGate.CanUseBusinessIntelligence && index < 2)
+            {
+                var title = index == 0 ? "Branch Sales" : "Completed Orders";
+                var value = metricValues[index].Text;
+                var range = fromDate.Value.ToString("dd MMM yyyy", System.Globalization.CultureInfo.CurrentCulture)
+                    + " – " + toDate.Value.ToString("dd MMM yyyy", System.Globalization.CultureInfo.CurrentCulture);
+                var detail = index == 0
+                    ? "Revenue for the selected branch and date range. Click a chart point for its daily breakdown."
+                    : "Completed orders for the selected branch and date range.";
+                MessageBox.Show(this, value + Environment.NewLine + range + Environment.NewLine + detail, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             string[] pages = { "Branch Analytics", "Branch Reports", "Material Stock", "Voids & Refunds" };
             OpenModule(pages[index]);
         }

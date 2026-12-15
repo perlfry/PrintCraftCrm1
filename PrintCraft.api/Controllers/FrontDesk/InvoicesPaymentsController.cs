@@ -81,10 +81,11 @@ ORDER BY p.PaidAt DESC";
             await using var connection = await OpenTenantConnection(cancellationToken);
             var actor = await FrontDeskBranchScope.FromHeaderAsync(Request, connection, null, cancellationToken);
             if (actor == null) return Problem(statusCode: 401, title: "Staff authentication required", detail: "A signed-in Front Desk account assigned to an active branch is required.");
-            await ExpirePromosAsync(connection, null, cancellationToken);
-            await ExpireLoyaltyRewardsAsync(connection, null, cancellationToken);
+            var canUseActions = await SubscriptionFeatureAccess.CanUseActionsAsync(connection, actor.BranchId, null, cancellationToken);
             var order = await ReadOrder(connection, null, printOrderId, actor.BranchId, cancellationToken);
             if (order == null) return NotFound(new { message = "The selected print order is no longer available." });
+            if (!canUseActions) return Ok(new PromoLookupResponse());
+            await ExpirePromosAsync(connection, null, cancellationToken);
             const string sql = @"SELECT PromoId,PromoCode,DiscountType,DiscountValue,DiscountPercent,
 COALESCE(NULLIF(MinimumSpend,0),MinOrderAmount,0) AS MinimumSpend
 FROM dbo.Promos
@@ -118,8 +119,9 @@ ORDER BY PromoCode;";
  LTRIM(RTRIM(CONCAT(c.FirstName,N' ',NULLIF(c.MiddleName,N''),N' ',c.LastName))) AS ClientName,
  o.ProductCategory,o.TotalAmount,c.LoyaltyPoints,o.DueDate,o.Status
 FROM dbo.PrintOrders o INNER JOIN dbo.Clients c ON c.ClientId=o.ClientId
-WHERE o.BranchId=@BranchId AND ISNULL(o.Status,N'') NOT LIKE N'Archived|%' AND ISNULL(o.Status,N'')<>N'Completed'
-AND NOT EXISTS(SELECT 1 FROM dbo.PaymentTransactions p WHERE p.PrintOrderId=o.PrintOrderId AND ISNULL(p.IsArchived,0)=0)
+ WHERE o.BranchId=@BranchId AND ISNULL(o.IsArchived,0)=0 AND ISNULL(o.Status,N'') NOT LIKE N'Archived|%'
+ AND COALESCE(NULLIF(o.ProductionStatus,N''),o.Status) IN(N'Ready for Pickup',N'ReadyForPickup',N'Completed')
+ AND NOT EXISTS(SELECT 1 FROM dbo.PaymentTransactions p WHERE p.PrintOrderId=o.PrintOrderId AND ISNULL(p.IsArchived,0)=0 AND ISNULL(p.InvoiceStatus,N'') NOT IN(N'Voided',N'Refunded'))
 ORDER BY o.CreatedAt DESC";
             var orders = new List<CheckoutOrder>();
             await using (var command = new SqlCommand(sql, connection))
@@ -142,12 +144,17 @@ ORDER BY o.CreatedAt DESC";
             await using var connection = await OpenTenantConnection(cancellationToken);
             var actor = await FrontDeskBranchScope.FromHeaderAsync(Request, connection, null, cancellationToken);
             if (actor == null) return Problem(statusCode: 401, title: "Staff authentication required", detail: "A signed-in Front Desk account assigned to an active branch is required.");
-            await ExpirePromosAsync(connection, null, cancellationToken);
-            await ExpireLoyaltyRewardsAsync(connection, null, cancellationToken);
+            var canUseActions = await SubscriptionFeatureAccess.CanUseActionsAsync(connection, actor.BranchId, null, cancellationToken);
+            if (canUseActions)
+            {
+                await ExpirePromosAsync(connection, null, cancellationToken);
+                await ExpireLoyaltyRewardsAsync(connection, null, cancellationToken);
+            }
             var order = await ReadOrder(connection, null, printOrderId, actor.BranchId, cancellationToken);
             if (order == null) return NotFound(new { message = "The print order is no longer available." });
-            var offer = await EvaluateOffer(connection, null, order, promoCode ?? string.Empty, rewardId, cancellationToken);
-            var rewards = await ReadRewards(connection, order.ClientId, order.TotalAmount, cancellationToken);
+            var offer = await EvaluateOffer(connection, null, order, canUseActions ? promoCode ?? string.Empty : string.Empty, canUseActions ? rewardId : 0, canUseActions, cancellationToken);
+            if (!canUseActions) offer.LoyaltyPoints = 0;
+            var rewards = canUseActions ? await ReadRewards(connection, order.ClientId, order.TotalAmount, cancellationToken) : new List<RewardOption>();
             return Ok(new OfferResponse { Offer = offer, Rewards = rewards });
         }
         catch (Exception exception) { return DatabaseFailure(exception); }
@@ -166,15 +173,21 @@ ORDER BY o.CreatedAt DESC";
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
             var staff = await GetStaff(connection, transaction, request.StaffUserId, cancellationToken);
             if (staff == null) return Problem(statusCode: 401, title: "Staff authentication required", detail: "An active authenticated Front Desk staff account is required.");
-            await ExpirePromosAsync(connection, transaction, cancellationToken);
-            await ExpireLoyaltyRewardsAsync(connection, transaction, cancellationToken);
-            if (await ScalarInt(connection, transaction, "SELECT COUNT(1) FROM dbo.PaymentTransactions WITH (UPDLOCK,HOLDLOCK) WHERE PrintOrderId=@Id AND ISNULL(IsArchived,0)=0", cancellationToken, P("@Id", request.PrintOrderId)) > 0)
+            var canUseActions = await SubscriptionFeatureAccess.CanUseActionsAsync(connection, staff.BranchId, transaction, cancellationToken);
+            if (!canUseActions && (!string.IsNullOrWhiteSpace(request.PromoCode) || request.RewardId > 0))
+                return Problem(statusCode: 403, title: "Subscription feature unavailable", detail: "Promotions and loyalty rewards require a Growth or Enterprise subscription.");
+            if (canUseActions)
+            {
+                await ExpirePromosAsync(connection, transaction, cancellationToken);
+                await ExpireLoyaltyRewardsAsync(connection, transaction, cancellationToken);
+            }
+            if (await ScalarInt(connection, transaction, "SELECT COUNT(1) FROM dbo.PaymentTransactions WITH (UPDLOCK,HOLDLOCK) WHERE PrintOrderId=@Id AND ISNULL(IsArchived,0)=0 AND ISNULL(InvoiceStatus,N'') NOT IN(N'Voided',N'Refunded')", cancellationToken, P("@Id", request.PrintOrderId)) > 0)
                 return Problem(statusCode: 409, title: "Duplicate invoice", detail: "An active invoice already exists for this print order.");
             var order = await ReadOrder(connection, transaction, request.PrintOrderId, staff.BranchId, cancellationToken);
             if (order == null) return NotFound(new { message = "The selected print order no longer exists." });
-            if (order.Status.StartsWith("Archived|", StringComparison.OrdinalIgnoreCase) || string.Equals(order.Status, "Completed", StringComparison.OrdinalIgnoreCase))
-                return Problem(statusCode: 400, title: "Print order unavailable", detail: "An invoice can only be created for an active, incomplete print order.");
-            var offer = await EvaluateOffer(connection, transaction, order, request.PromoCode ?? string.Empty, request.RewardId, cancellationToken);
+            if (order.Status.StartsWith("Archived|", StringComparison.OrdinalIgnoreCase) || !IsProductionComplete(order.ProductionStatus, order.Status))
+                return Problem(statusCode: 400, title: "Print order unavailable", detail: "An invoice can only be created for an active print order whose production is Ready for Pickup or Completed.");
+            var offer = await EvaluateOffer(connection, transaction, order, request.PromoCode ?? string.Empty, request.RewardId, canUseActions, cancellationToken);
             if (!offer.PromoEligible && !string.IsNullOrWhiteSpace(request.PromoCode)) return Problem(statusCode: 400, title: "Promo is not eligible", detail: "The promo is invalid, expired, exhausted, below its minimum spend, or unavailable for this branch.");
             if (!offer.RewardEligible && request.RewardId > 0) return Problem(statusCode: 400, title: "Reward is not eligible", detail: "The selected loyalty reward is inactive, unavailable, or the client has insufficient points.");
             var total = order.TotalAmount - offer.BestDiscount;
@@ -287,7 +300,8 @@ UPDATE dbo.PrintOrders SET DueDate=@DueDate WHERE PrintOrderId=@OrderId;", conne
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
             var staff = await GetStaff(connection, transaction, request.StaffUserId, cancellationToken);
             if (staff == null) return Problem(statusCode: 401, title: "Staff authentication required", detail: "An active authenticated Front Desk staff account is required.");
-            await ExpireLoyaltyRewardsAsync(connection, transaction, cancellationToken);
+            var canUseActions = await SubscriptionFeatureAccess.CanUseActionsAsync(connection, staff.BranchId, transaction, cancellationToken);
+            if (canUseActions) await ExpireLoyaltyRewardsAsync(connection, transaction, cancellationToken);
             var invoice = await ReadInvoiceForUpdate(connection, transaction, id, staff.BranchId, cancellationToken);
             if (invoice == null || invoice.IsArchived) return NotFound(new { message = "The selected invoice is no longer available for payment." });
             if (invoice.PaymentStatus is "Voided" or "Refunded" or "Partially Refunded") return Problem(statusCode: 400, title: "Invoice unavailable", detail: "This invoice has been voided or refunded and cannot accept a payment.");
@@ -308,7 +322,7 @@ UPDATE dbo.PaymentTransactions SET AmountPaid=@Paid,ChangeAmount=0,BalanceRemain
                 AddMoney(command, "@Balance", remaining);
                 await command.ExecuteNonQueryAsync(cancellationToken);
             }
-            if (invoice.PromoId.HasValue && !invoice.PromoUsageCounted)
+            if (canUseActions && invoice.PromoId.HasValue && !invoice.PromoUsageCounted)
             {
                 const string promoSql = @"UPDATE dbo.Promos WITH (UPDLOCK) SET UsedCount=UsedCount+1 WHERE PromoId=@PromoId AND IsActive=1 AND GETDATE()>=COALESCE(StartDate,CreatedAt) AND (ExpiryDate IS NULL OR GETDATE()<DATEADD(day,1,CONVERT(date,ExpiryDate))) AND (UsageLimit IS NULL OR UsedCount<UsageLimit) AND @Subtotal>=COALESCE(NULLIF(MinimumSpend,0),MinOrderAmount,0) AND (EligibleBranchId IS NULL OR EligibleBranchId=@BranchId)";
                 await using var promo = new SqlCommand(promoSql, connection, transaction);
@@ -320,7 +334,7 @@ UPDATE dbo.PaymentTransactions SET AmountPaid=@Paid,ChangeAmount=0,BalanceRemain
                 counted.Parameters.Add("@Id", SqlDbType.Int).Value = id;
                 await counted.ExecuteNonQueryAsync(cancellationToken);
             }
-            if (invoice.RewardId.HasValue && !invoice.LoyaltyRewardRedeemed)
+            if (canUseActions && invoice.RewardId.HasValue && !invoice.LoyaltyRewardRedeemed)
             {
                 var required = await ScalarInt(connection, transaction, "SELECT RequiredPoints FROM dbo.LoyaltyTiers WITH (UPDLOCK,HOLDLOCK) WHERE LoyaltyTierId=@RewardId AND IsActive=1 AND StartDate<=GETDATE() AND (ExpiryDate IS NULL OR GETDATE()<=ExpiryDate)", cancellationToken, P("@RewardId", invoice.RewardId.Value));
                 await using var redeem = new SqlCommand("UPDATE dbo.Clients SET LoyaltyPoints=LoyaltyPoints-@Points WHERE ClientId=@ClientId AND LoyaltyPoints>=@Points", connection, transaction);
@@ -335,21 +349,31 @@ UPDATE dbo.PaymentTransactions SET AmountPaid=@Paid,ChangeAmount=0,BalanceRemain
                 txn.Parameters.Add("@Details", SqlDbType.NVarChar, 500).Value = "RewardId=" + invoice.RewardId.Value.ToString(CultureInfo.InvariantCulture) + "; invoice=" + invoice.ReceiptNumber + "; " + invoice.BillingNotes;
                 await txn.ExecuteNonQueryAsync(cancellationToken);
             }
-            var points = remaining <= 0m ? (int)Math.Floor(Math.Floor(invoice.Subtotal / 100m) * invoice.TierMultiplier) : 0;
-            await using (var loyalty = new SqlCommand(@"UPDATE c SET LifetimeSpend=ISNULL(c.LifetimeSpend,0)+@Amount,LoyaltyPoints=c.LoyaltyPoints+@Points,TierId=CASE WHEN earned.TierId IS NOT NULL AND (currentTier.TierId IS NULL OR earned.MinAnnualSpend>currentTier.MinAnnualSpend) THEN earned.TierId ELSE c.TierId END
+            var points = canUseActions && remaining <= 0m ? (int)Math.Floor(Math.Floor(invoice.Subtotal / 100m) * invoice.TierMultiplier) : 0;
+            if (canUseActions)
+            {
+                await using (var loyalty = new SqlCommand(@"UPDATE c SET LifetimeSpend=ISNULL(c.LifetimeSpend,0)+@Amount,LoyaltyPoints=c.LoyaltyPoints+@Points,TierId=CASE WHEN earned.TierId IS NOT NULL AND (currentTier.TierId IS NULL OR earned.MinAnnualSpend>currentTier.MinAnnualSpend) THEN earned.TierId ELSE c.TierId END
 FROM dbo.Clients c
 LEFT JOIN dbo.ClientTiers currentTier ON currentTier.TierId=c.TierId AND currentTier.IsActive=1
 OUTER APPLY(SELECT TOP(1) t.TierId,t.MinAnnualSpend FROM dbo.ClientTiers t WHERE t.IsActive=1 AND t.MinAnnualSpend<=ISNULL(c.LifetimeSpend,0)+@Amount ORDER BY t.MinAnnualSpend DESC,t.TierId DESC) earned
 WHERE c.ClientId=@ClientId;
 IF @Points>0 INSERT dbo.LoyaltyTransactions(ClientId,PrintOrderId,PaymentTransactionId,Points,TransactionType,Details,CreatedAt) VALUES(@ClientId,@OrderId,@PaymentId,@Points,N'Points Earned',@Details,SYSUTCDATETIME());", connection, transaction))
+                {
+                    AddMoney(loyalty, "@Amount", request.Amount);
+                    loyalty.Parameters.Add("@Points", SqlDbType.Int).Value = points;
+                    loyalty.Parameters.Add("@ClientId", SqlDbType.Int).Value = invoice.ClientId;
+                    loyalty.Parameters.Add("@OrderId", SqlDbType.Int).Value = invoice.PrintOrderId;
+                    loyalty.Parameters.Add("@PaymentId", SqlDbType.Int).Value = id;
+                    loyalty.Parameters.Add("@Details", SqlDbType.NVarChar, 500).Value = "Order PHP " + invoice.Subtotal.ToString("N2", CultureInfo.InvariantCulture) + "; invoice=" + invoice.ReceiptNumber;
+                    await loyalty.ExecuteNonQueryAsync(cancellationToken);
+                }
+            }
+            else
             {
-                AddMoney(loyalty, "@Amount", request.Amount);
-                loyalty.Parameters.Add("@Points", SqlDbType.Int).Value = points;
-                loyalty.Parameters.Add("@ClientId", SqlDbType.Int).Value = invoice.ClientId;
-                loyalty.Parameters.Add("@OrderId", SqlDbType.Int).Value = invoice.PrintOrderId;
-                loyalty.Parameters.Add("@PaymentId", SqlDbType.Int).Value = id;
-                loyalty.Parameters.Add("@Details", SqlDbType.NVarChar, 500).Value = "Order PHP " + invoice.Subtotal.ToString("N2", CultureInfo.InvariantCulture) + "; invoice=" + invoice.ReceiptNumber;
-                await loyalty.ExecuteNonQueryAsync(cancellationToken);
+                await using var lifetimeSpend = new SqlCommand("UPDATE dbo.Clients SET LifetimeSpend=ISNULL(LifetimeSpend,0)+@Amount WHERE ClientId=@ClientId;", connection, transaction);
+                AddMoney(lifetimeSpend, "@Amount", request.Amount);
+                lifetimeSpend.Parameters.Add("@ClientId", SqlDbType.Int).Value = invoice.ClientId;
+                await lifetimeSpend.ExecuteNonQueryAsync(cancellationToken);
             }
             await SyncOrderPaymentStatus(connection, transaction, invoice.PrintOrderId, cancellationToken);
             var paymentAudit = "Invoice=" + invoice.ReceiptNumber + "; Ticket=" + invoice.TicketNumber + "; Amount PHP " + request.Amount.ToString("N2", CultureInfo.InvariantCulture) + "; Points earned=" + points.ToString(CultureInfo.InvariantCulture);
@@ -430,20 +454,20 @@ VALUES(@BranchId,@Ticket,@Invoice,@Amount,@Type,@Reason,@By,N'Pending',SYSUTCDAT
     {
         const string sql = @"SELECT o.PrintOrderId,o.TicketNumber,o.ClientId,o.BranchId,
 LTRIM(RTRIM(CONCAT(c.FirstName,N' ',NULLIF(c.MiddleName,N''),N' ',c.LastName))) AS ClientName,
-o.ProductCategory,o.TotalAmount,c.LoyaltyPoints,o.DueDate,o.Status
-FROM dbo.PrintOrders o INNER JOIN dbo.Clients c ON c.ClientId=o.ClientId WHERE o.PrintOrderId=@Id AND o.BranchId=@BranchId";
+ o.ProductCategory,o.TotalAmount,c.LoyaltyPoints,o.DueDate,o.Status,o.ProductionStatus
+FROM dbo.PrintOrders o INNER JOIN dbo.Clients c ON c.ClientId=o.ClientId WHERE o.PrintOrderId=@Id AND o.BranchId=@BranchId AND ISNULL(o.IsArchived,0)=0";
         await using var command = new SqlCommand(sql, connection, transaction);
         command.Parameters.Add("@Id", SqlDbType.Int).Value = id;
         command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new CheckoutOrder { PrintOrderId = reader.GetInt32(0), TicketNumber = reader.GetString(1), ClientId = reader.GetInt32(2), BranchId = reader.GetInt32(3), ClientName = reader.GetString(4), ProductCategory = reader.GetString(5), TotalAmount = reader.GetDecimal(6), LoyaltyPoints = IntegerValue(reader, 7), DueDate = reader.IsDBNull(8) ? null : reader.GetDateTime(8), Status = reader.GetString(9) };
+        return new CheckoutOrder { PrintOrderId = reader.GetInt32(0), TicketNumber = reader.GetString(1), ClientId = reader.GetInt32(2), BranchId = reader.GetInt32(3), ClientName = reader.GetString(4), ProductCategory = reader.GetString(5), TotalAmount = reader.GetDecimal(6), LoyaltyPoints = IntegerValue(reader, 7), DueDate = reader.IsDBNull(8) ? null : reader.GetDateTime(8), Status = reader.GetString(9), ProductionStatus = reader.IsDBNull(10) ? string.Empty : reader.GetString(10) };
     }
 
-    private static async Task<CheckoutOffer> EvaluateOffer(SqlConnection connection, SqlTransaction? transaction, CheckoutOrder order, string promoCode, int rewardId, CancellationToken cancellationToken)
+    private static async Task<CheckoutOffer> EvaluateOffer(SqlConnection connection, SqlTransaction? transaction, CheckoutOrder order, string promoCode, int rewardId, bool canUseActions, CancellationToken cancellationToken)
     {
         const string sql = @"SELECT c.LoyaltyPoints,ISNULL(c.LifetimeSpend,0),COALESCE(assigned.TierName,earned.TierName),ISNULL(COALESCE(assigned.PointsMultiplier,earned.PointsMultiplier),1),
-CAST(CASE WHEN COALESCE(assigned.TierId,earned.TierId) IS NULL OR (ISNULL(COALESCE(assigned.EligibleServices,earned.EligibleServices),N'All services') NOT IN(N'All services',@Category) AND ISNULL(COALESCE(assigned.EligibleServices,earned.EligibleServices),N'All services')<>N'') THEN 0 ELSE @Subtotal*ISNULL(COALESCE(assigned.DiscountRate,earned.DiscountRate),0)/100.0 END AS DECIMAL(18,2)) AS TierDiscount,
+ CAST(CASE WHEN @CanUseActions=0 OR COALESCE(assigned.TierId,earned.TierId) IS NULL OR (ISNULL(COALESCE(assigned.EligibleServices,earned.EligibleServices),N'All services') NOT IN(N'All services',@Category) AND ISNULL(COALESCE(assigned.EligibleServices,earned.EligibleServices),N'All services')<>N'') THEN 0 ELSE @Subtotal*ISNULL(COALESCE(assigned.DiscountRate,earned.DiscountRate),0)/100.0 END AS DECIMAL(18,2)) AS TierDiscount,
 p.PromoId,p.PromoCode,
 CAST(CASE WHEN @PromoCode=N'' THEN 1 WHEN p.PromoId IS NOT NULL AND p.IsActive=1 AND GETDATE()>=COALESCE(p.StartDate,p.CreatedAt) AND (p.ExpiryDate IS NULL OR GETDATE()<DATEADD(day,1,CONVERT(date,p.ExpiryDate))) AND (p.UsageLimit IS NULL OR p.UsedCount<p.UsageLimit) AND @Subtotal>=COALESCE(NULLIF(p.MinimumSpend,0),p.MinOrderAmount,0) AND (p.EligibleBranchId IS NULL OR p.EligibleBranchId=@BranchId) THEN 1 ELSE 0 END AS BIT) AS PromoEligible,
 CAST(CASE WHEN p.PromoId IS NOT NULL AND p.IsActive=1 AND GETDATE()>=COALESCE(p.StartDate,p.CreatedAt) AND (p.ExpiryDate IS NULL OR GETDATE()<DATEADD(day,1,CONVERT(date,p.ExpiryDate))) AND (p.UsageLimit IS NULL OR p.UsedCount<p.UsageLimit) AND @Subtotal>=COALESCE(NULLIF(p.MinimumSpend,0),p.MinOrderAmount,0) AND (p.EligibleBranchId IS NULL OR p.EligibleBranchId=@BranchId) THEN CASE WHEN p.DiscountType IN(N'Fixed',N'Fixed PHP') THEN p.DiscountValue ELSE @Subtotal*COALESCE(NULLIF(p.DiscountValue,0),p.DiscountPercent)/100.0 END ELSE 0 END AS DECIMAL(18,2)) AS PromoDiscount,
@@ -464,6 +488,7 @@ WHERE c.ClientId=@ClientId";
         AddMoney(command, "@Subtotal", order.TotalAmount);
         command.Parameters.Add("@BranchId", SqlDbType.Int).Value = order.BranchId;
         command.Parameters.Add("@ClientId", SqlDbType.Int).Value = order.ClientId;
+        command.Parameters.Add("@CanUseActions", SqlDbType.Bit).Value = canUseActions;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("The selected client is no longer available.");
         var tierDiscount = reader.GetDecimal(4);
@@ -473,6 +498,14 @@ WHERE c.ClientId=@ClientId";
         var source = best <= 0m ? "None" : tierDiscount >= promoDiscount && tierDiscount >= rewardDiscount ? "Tier" : promoDiscount >= rewardDiscount ? "Promo" : "Loyalty";
         var bestDiscount = Math.Min(order.TotalAmount, best);
         return new CheckoutOffer { LoyaltyPoints = IntegerValue(reader, 0), TierName = reader.IsDBNull(2) ? string.Empty : reader.GetString(2), TierMultiplier = reader.GetDecimal(3), TierDiscount = tierDiscount, PromoId = reader.IsDBNull(5) ? 0 : IntegerValue(reader, 5), PromoCode = reader.IsDBNull(6) ? string.Empty : reader.GetString(6), PromoEligible = reader.GetBoolean(7), PromoDiscount = promoDiscount, RewardId = reader.IsDBNull(9) ? 0 : IntegerValue(reader, 9), RewardCode = reader.IsDBNull(10) ? string.Empty : reader.GetString(10), RewardPoints = reader.IsDBNull(11) ? 0 : IntegerValue(reader, 11), RewardEligible = reader.GetBoolean(12), RewardDiscount = rewardDiscount, PromoRetentionReason = reader.GetString(14), RewardRetentionReason = reader.GetString(15), BestDiscount = bestDiscount, TotalDue = Math.Max(0m, order.TotalAmount - bestDiscount), DiscountSource = source };
+    }
+
+    private static bool IsProductionComplete(string productionStatus, string orderStatus)
+    {
+        var status = string.IsNullOrWhiteSpace(productionStatus) ? orderStatus : productionStatus;
+        return string.Equals(status, "Ready for Pickup", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "ReadyForPickup", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "Completed", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<List<RewardOption>> ReadRewards(SqlConnection connection, int clientId, decimal subtotal, CancellationToken cancellationToken)
@@ -616,7 +649,7 @@ public sealed class InvoiceRegisterResponse { public IReadOnlyList<InvoiceRecord
 public sealed class InvoiceRecord { public int PaymentId { get; set; } public string ReceiptNumber { get; set; } = string.Empty; public int? PromoId { get; set; } public string PromoCode { get; set; } = string.Empty; public int PrintOrderId { get; set; } public string TicketNumber { get; set; } = string.Empty; public int BranchId { get; set; } public int ClientId { get; set; } public string ClientName { get; set; } = string.Empty; public decimal Subtotal { get; set; } public decimal InvoiceTotal { get; set; } public decimal DiscountApplied { get; set; } public int LoyaltyPointsRedeemed { get; set; } public decimal AmountPaid { get; set; } public decimal ChangeDue { get; set; } public decimal BalanceRemaining { get; set; } public string PaymentMethod { get; set; } = string.Empty; public bool IsArchived { get; set; } public string BillingNotes { get; set; } = string.Empty; public DateTime DueDate { get; set; } public DateTime CreatedAt { get; set; } public string PaymentStatus { get; set; } = string.Empty; }
 public sealed class InvoiceMetrics { public decimal TodayPaid { get; set; } public decimal MonthPaid { get; set; } public decimal Outstanding { get; set; } public int OverdueCount { get; set; } }
 public sealed class CheckoutLookupResponse { public IReadOnlyList<CheckoutOrder> Orders { get; set; } = Array.Empty<CheckoutOrder>(); }
-public sealed class CheckoutOrder { public int PrintOrderId { get; set; } public string TicketNumber { get; set; } = string.Empty; public int ClientId { get; set; } public int BranchId { get; set; } public string ClientName { get; set; } = string.Empty; public string ProductCategory { get; set; } = string.Empty; public decimal TotalAmount { get; set; } public int LoyaltyPoints { get; set; } public DateTime? DueDate { get; set; } public string Status { get; set; } = string.Empty; }
+    public sealed class CheckoutOrder { public int PrintOrderId { get; set; } public string TicketNumber { get; set; } = string.Empty; public int ClientId { get; set; } public int BranchId { get; set; } public string ClientName { get; set; } = string.Empty; public string ProductCategory { get; set; } = string.Empty; public decimal TotalAmount { get; set; } public int LoyaltyPoints { get; set; } public DateTime? DueDate { get; set; } public string Status { get; set; } = string.Empty; public string ProductionStatus { get; set; } = string.Empty; }
 public sealed class OfferResponse { public CheckoutOffer Offer { get; set; } = new(); public IReadOnlyList<RewardOption> Rewards { get; set; } = Array.Empty<RewardOption>(); }
 public sealed class CheckoutOffer { public int LoyaltyPoints { get; set; } public string TierName { get; set; } = string.Empty; public decimal TierMultiplier { get; set; } = 1m; public decimal TierDiscount { get; set; } public int PromoId { get; set; } public string PromoCode { get; set; } = string.Empty; public bool PromoEligible { get; set; } public decimal PromoDiscount { get; set; } public int RewardId { get; set; } public string RewardCode { get; set; } = string.Empty; public int RewardPoints { get; set; } public bool RewardEligible { get; set; } public decimal RewardDiscount { get; set; } public string PromoRetentionReason { get; set; } = string.Empty; public string RewardRetentionReason { get; set; } = string.Empty; public decimal BestDiscount { get; set; } public decimal TotalDue { get; set; } public string DiscountSource { get; set; } = "None"; }
 public sealed class RewardOption { public int LoyaltyTierId { get; set; } public string TierCode { get; set; } = string.Empty; public int RequiredPoints { get; set; } public decimal DiscountPercent { get; set; } public decimal MinimumOrder { get; set; } public string RewardLabel { get; set; } = string.Empty; }

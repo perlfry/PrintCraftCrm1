@@ -1,5 +1,6 @@
 using System.Data;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using PrintCraft.api.Services;
@@ -24,7 +25,8 @@ public sealed class InquiriesQuotesController : ControllerBase
         try
         {
             await using var connection = await OpenTenantConnection(cancellationToken);
-            if (await FrontDeskBranchScope.FromHeaderAsync(Request, connection, null, cancellationToken) == null) return Unauthorized(new { error = "An active Front Desk staff account is required." });
+            var actor = await FrontDeskBranchScope.FromHeaderAsync(Request, connection, null, cancellationToken);
+            if (actor == null) return Unauthorized(new { error = "An active Front Desk staff account is required." });
             var categories = new List<string>();
             await using (var command = new SqlCommand("SELECT DISTINCT sc.Category FROM dbo.ServiceCatalog AS sc WHERE sc.IsActive=1 AND NULLIF(LTRIM(RTRIM(sc.Category)),N'') IS NOT NULL ORDER BY sc.Category", connection))
             await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -125,9 +127,11 @@ ORDER BY e.CreatedAt DESC";
         try
         {
             await using var connection = await OpenTenantConnection(cancellationToken);
-            if (await FrontDeskBranchScope.FromHeaderAsync(Request, connection, null, cancellationToken) == null) return Unauthorized(new { error = "An active Front Desk staff account is required." });
-            await using var command = new SqlCommand("SELECT UnitCost FROM dbo.Materials WHERE MaterialId=@MaterialId AND IsActive=1", connection);
+            var actor = await FrontDeskBranchScope.FromHeaderAsync(Request, connection, null, cancellationToken);
+            if (actor == null) return Unauthorized(new { error = "An active Front Desk staff account is required." });
+            await using var command = new SqlCommand("SELECT UnitCost FROM dbo.Materials WHERE MaterialId=@MaterialId AND BranchId=@BranchId AND IsActive=1", connection);
             command.Parameters.Add("@MaterialId", SqlDbType.Int).Value = materialId;
+            command.Parameters.Add("@BranchId", SqlDbType.Int).Value = actor.BranchId;
             var result = await command.ExecuteScalarAsync(cancellationToken);
             if (result == null || result == DBNull.Value) return Problem(statusCode: 404, title: "Material unavailable", detail: "The selected material is no longer active.");
             return Ok(new EstimateResponse { Amount = Convert.ToDecimal(result, CultureInfo.InvariantCulture) * units });
@@ -146,8 +150,9 @@ ORDER BY e.CreatedAt DESC";
         try
         {
             await using var connection = await OpenTenantConnection(cancellationToken);
-            if (await FrontDeskBranchScope.FromStaffIdAsync(connection, null, request.StaffUserId, cancellationToken) == null) return Unauthorized(new { error = "An active Front Desk staff account is required." });
-            var missing = await ValidateSelections(connection, request, cancellationToken);
+            var staff = await FrontDeskBranchScope.FromStaffIdAsync(connection, null, request.StaffUserId, cancellationToken);
+            if (staff == null) return Unauthorized(new { error = "An active Front Desk staff account is required." });
+            var missing = await ValidateSelections(connection, request, staff.BranchId, cancellationToken);
             return missing == null ? NoContent() : Problem(statusCode: 400, title: missing.Title, detail: missing.Message);
         }
         catch (Exception exception)
@@ -165,10 +170,10 @@ ORDER BY e.CreatedAt DESC";
         {
             await using var connection = await OpenTenantConnection(cancellationToken);
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
-            var selectionError = await ValidateSelections(connection, request, cancellationToken, transaction);
-            if (selectionError != null) return Problem(statusCode: 400, title: selectionError.Title, detail: selectionError.Message);
             var staff = await GetStaff(connection, transaction, request.StaffUserId, cancellationToken);
             if (staff == null) return Problem(statusCode: 401, title: "Staff authentication required", detail: "An active authenticated Front Desk staff account is required.");
+            var selectionError = await ValidateSelections(connection, request, staff.BranchId, cancellationToken, transaction);
+            if (selectionError != null) return Problem(statusCode: 400, title: selectionError.Title, detail: selectionError.Message);
             var duplicate = await IsDuplicate(connection, transaction, request, 0, staff.BranchId, cancellationToken);
             if (duplicate) return Problem(statusCode: 409, title: "Duplicate inquiry", detail: "An active inquiry with these client and print specifications already exists for today.");
             var specifications = BuildSpecifications(request);
@@ -204,10 +209,10 @@ SELECT CONVERT(int,SCOPE_IDENTITY());";
         {
             await using var connection = await OpenTenantConnection(cancellationToken);
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
-            var selectionError = await ValidateSelections(connection, request, cancellationToken, transaction);
-            if (selectionError != null) return Problem(statusCode: 400, title: selectionError.Title, detail: selectionError.Message);
             var staff = await GetStaff(connection, transaction, request.StaffUserId, cancellationToken);
             if (staff == null) return Problem(statusCode: 401, title: "Staff authentication required", detail: "An active authenticated Front Desk staff account is required.");
+            var selectionError = await ValidateSelections(connection, request, staff.BranchId, cancellationToken, transaction);
+            if (selectionError != null) return Problem(statusCode: 400, title: selectionError.Title, detail: selectionError.Message);
             if (await IsDuplicate(connection, transaction, request, id, staff.BranchId, cancellationToken)) return Problem(statusCode: 409, title: "Duplicate inquiry", detail: "An active inquiry with these client and print specifications already exists for today.");
             const string sql = "UPDATE dbo.Enquiries SET ClientId=@ClientId,ProductCategory=@Category,Specifications=@Specifications,EstimatedCost=@EstimatedCost,Status=@Status,FollowUpDate=@FollowUpDate WHERE EnquiryId=@Id AND BranchId=@BranchId";
             await using (var command = new SqlCommand(sql, connection, transaction))
@@ -264,10 +269,10 @@ SELECT CONVERT(int,SCOPE_IDENTITY());";
         {
             await using var connection = await OpenTenantConnection(cancellationToken);
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
-            var selectionError = await ValidateSelections(connection, request, cancellationToken, transaction);
-            if (selectionError != null) return Problem(statusCode: 400, title: selectionError.Title, detail: selectionError.Message);
             var staff = await GetStaff(connection, transaction, request.StaffUserId, cancellationToken);
             if (staff == null) return Problem(statusCode: 401, title: "Staff authentication required", detail: "An active authenticated Front Desk staff account is required.");
+            var selectionError = await ValidateSelections(connection, request, staff.BranchId, cancellationToken, transaction);
+            if (selectionError != null) return Problem(statusCode: 400, title: selectionError.Title, detail: selectionError.Message);
             const string readSql = "SELECT ClientId,ProductCategory,Specifications,EstimatedCost FROM dbo.Enquiries WITH (UPDLOCK,ROWLOCK) WHERE EnquiryId=@Id AND BranchId=@BranchId AND Status<>'Converted' AND IsArchived=0";
             int clientId;
             string category;
@@ -285,8 +290,16 @@ SELECT CONVERT(int,SCOPE_IDENTITY());";
                 cost = reader.GetDecimal(3);
             }
             var ticket = "PC-" + Guid.NewGuid().ToString("N")[..18].ToUpperInvariant();
-            const string orderSql = @"INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt,BranchId)
-VALUES (@Ticket,@ClientId,@MaterialId,@Category,@Specifications,0,0,1,@Notes,N'Pending',@Cost,0,@Cost,N'Unpaid',DATEADD(day,7,SYSUTCDATETIME()),SYSUTCDATETIME(),COALESCE(@BranchId,(SELECT TOP (1) BranchId FROM dbo.Branches WHERE BranchCode=N'MAIN')));
+            if (!TryParseQuantity(request.Quantity, out var quantity)) return Problem(statusCode: 400, title: "Numeric quantity required", detail: "Enter a numeric quantity before converting this quote to a production order.");
+            var materialUnit = await ReadMaterialUnitAsync(connection, transaction, request.MaterialId, staff.BranchId, cancellationToken);
+            if (materialUnit == null) return Problem(statusCode: 400, title: "Material unavailable", detail: "Select an active material assigned to this branch before converting the quote.");
+            var dimensions = ParsePrintDimensions(specifications);
+            var usage = MaterialStockLedger.CalculateUsage(materialUnit, dimensions.Width, dimensions.Height, quantity);
+            if (usage <= 0m) return Problem(statusCode: 400, title: "Print size required", detail: "Enter a numeric print size for this area-based material before converting the quote.");
+            try { await MaterialStockLedger.EnsureAvailableAsync(connection, transaction, staff.BranchId, request.MaterialId, usage, cancellationToken); }
+            catch (InvalidOperationException exception) { return Problem(statusCode: 409, title: "Insufficient branch stock", detail: exception.Message); }
+            const string orderSql = @"INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt,BranchId,ProductionStatus)
+VALUES (@Ticket,@ClientId,@MaterialId,@Category,@Specifications,@Width,@Height,@Quantity,@Notes,N'Queued',@Cost,0,@Cost,N'Unpaid',DATEADD(day,7,SYSUTCDATETIME()),SYSUTCDATETIME(),@BranchId,N'Queued');
 UPDATE dbo.Enquiries SET Status=N'Converted' WHERE EnquiryId=@Id AND BranchId=@BranchId";
             await using (var command = new SqlCommand(orderSql, connection, transaction))
             {
@@ -295,6 +308,9 @@ UPDATE dbo.Enquiries SET Status=N'Converted' WHERE EnquiryId=@Id AND BranchId=@B
                 command.Parameters.Add("@MaterialId", SqlDbType.Int).Value = request.MaterialId;
                 command.Parameters.Add("@Category", SqlDbType.NVarChar, 80).Value = category;
                 command.Parameters.Add("@Specifications", SqlDbType.NVarChar, 1000).Value = specifications;
+                command.Parameters.Add("@Width", SqlDbType.Decimal).Value = dimensions.Width;
+                command.Parameters.Add("@Height", SqlDbType.Decimal).Value = dimensions.Height;
+                command.Parameters.Add("@Quantity", SqlDbType.Int).Value = quantity;
                 command.Parameters.Add("@Notes", SqlDbType.NVarChar, 500).Value = "Converted from inquiry by " + staff.DisplayName;
                 command.Parameters.Add("@Cost", SqlDbType.Decimal).Value = cost;
                 command.Parameters["@Cost"].Precision = 18;
@@ -344,19 +360,47 @@ UPDATE dbo.Enquiries SET Status=N'Converted' WHERE EnquiryId=@Id AND BranchId=@B
         return null;
     }
 
-    private static async Task<ValidationError?> ValidateSelections(SqlConnection connection, InquiryMutationRequest request, CancellationToken cancellationToken, SqlTransaction? transaction = null)
+    private static async Task<ValidationError?> ValidateSelections(SqlConnection connection, InquiryMutationRequest request, int branchId, CancellationToken cancellationToken, SqlTransaction? transaction = null)
     {
         const string sql = @"SELECT
 CASE WHEN EXISTS (SELECT 1 FROM dbo.Clients WHERE ClientId=@ClientId AND IsActive=1) THEN 1 ELSE 0 END,
-CASE WHEN EXISTS (SELECT 1 FROM dbo.Materials WHERE MaterialId=@MaterialId AND IsActive=1) THEN 1 ELSE 0 END";
+CASE WHEN EXISTS (SELECT 1 FROM dbo.Materials WHERE MaterialId=@MaterialId AND BranchId=@BranchId AND IsActive=1) THEN 1 ELSE 0 END";
         await using var command = new SqlCommand(sql, connection, transaction);
         command.Parameters.Add("@ClientId", SqlDbType.Int).Value = request.ClientId;
         command.Parameters.Add("@MaterialId", SqlDbType.Int).Value = request.MaterialId;
+        command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return new("Inquiry selection invalid", "The selected client or material is unavailable.");
         if (!reader.GetBoolean(0)) return new("Client unavailable", "The selected client is no longer active.");
         if (!reader.GetBoolean(1)) return new("Material unavailable", "The selected material is no longer active.");
         return null;
+    }
+
+    private static async Task<string?> ReadMaterialUnitAsync(SqlConnection connection, SqlTransaction transaction, int materialId, int branchId, CancellationToken cancellationToken)
+    {
+        await using var command = new SqlCommand("SELECT UnitOfMeasure FROM dbo.Materials WHERE MaterialId=@MaterialId AND BranchId=@BranchId AND IsActive=1;", connection, transaction);
+        command.Parameters.Add("@MaterialId", SqlDbType.Int).Value = materialId;
+        command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        return value == null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryParseQuantity(string value, out int quantity)
+    {
+        var match = Regex.Match(value ?? string.Empty, @"\d[\d,]*");
+        return int.TryParse(match.Value.Replace(",", string.Empty, StringComparison.Ordinal), NumberStyles.None, CultureInfo.InvariantCulture, out quantity) && quantity > 0;
+    }
+
+    private static (decimal Width, decimal Height) ParsePrintDimensions(string specifications)
+    {
+        var match = Regex.Match(specifications ?? string.Empty, @"(?<width>\d+(?:\.\d+)?)\s*x\s*(?<height>\d+(?:\.\d+)?)", RegexOptions.IgnoreCase);
+        if (match.Success && decimal.TryParse(match.Groups["width"].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var width) && decimal.TryParse(match.Groups["height"].Value, NumberStyles.Number, CultureInfo.InvariantCulture, out var height))
+            return (width, height);
+        var normalized = (specifications ?? string.Empty).Trim();
+        if (normalized.StartsWith("A4", StringComparison.OrdinalIgnoreCase)) return (8.27m, 11.69m);
+        if (normalized.StartsWith("A5", StringComparison.OrdinalIgnoreCase)) return (5.83m, 8.27m);
+        if (normalized.StartsWith("A3", StringComparison.OrdinalIgnoreCase)) return (11.69m, 16.54m);
+        return (0m, 0m);
     }
 
     private static async Task<bool> IsDuplicate(SqlConnection connection, SqlTransaction transaction, InquiryMutationRequest request, int ignoreId, int branchId, CancellationToken cancellationToken)

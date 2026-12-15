@@ -153,6 +153,53 @@ public sealed class PrintOrdersController : ControllerBase
         }
     }
 
+    [HttpPost("{orderId:int}/release")]
+    public async Task<IActionResult> ReleaseOrder(int orderId, [FromBody] ReleaseOrderRequest request, CancellationToken cancellationToken)
+    {
+        if (orderId <= 0) return ApiError(StatusCodes.Status400BadRequest, "Choose a valid print order to release.");
+        try
+        {
+            await using var connection = await OpenTenantConnectionAsync(cancellationToken);
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+            var actor = await ReadActiveFrontDeskStaffAsync(connection, transaction, request.StaffUserId, cancellationToken);
+            if (actor == null) return ApiError(StatusCodes.Status403Forbidden, "An active Front Desk staff account is required to release print orders.");
+
+            string status;
+            string productionStatus;
+            await using (var command = new SqlCommand("SELECT Status,ProductionStatus FROM dbo.PrintOrders WITH (UPDLOCK,HOLDLOCK) WHERE PrintOrderId=@PrintOrderId AND BranchId=@BranchId AND ISNULL(IsArchived,0)=0;", connection, transaction))
+            {
+                command.Parameters.Add("@PrintOrderId", SqlDbType.Int).Value = orderId;
+                command.Parameters.Add("@BranchId", SqlDbType.Int).Value = actor.BranchId;
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) return ApiError(StatusCodes.Status404NotFound, "The print order is not available in this branch.");
+                status = StringValue(reader, 0);
+                productionStatus = StringValue(reader, 1);
+            }
+            if (IsArchived(status) || (!IsReady(productionStatus) && !string.Equals(productionStatus, "Completed", StringComparison.OrdinalIgnoreCase)))
+                return ApiError(StatusCodes.Status409Conflict, "Production must mark this order Ready for Pickup or Completed before it can be released.");
+            if (await ExistsAsync(connection, transaction, "SELECT COUNT(1) FROM dbo.AuditLogs WITH (UPDLOCK,HOLDLOCK) WHERE Module=N'Print Orders' AND Action=N'Print order released' AND Details LIKE N'PrintOrderId='+CONVERT(NVARCHAR(20),@Id)+N';%'", orderId, cancellationToken))
+                return ApiError(StatusCodes.Status409Conflict, "This print order has already been released.");
+            var paidInvoiceCount = await ScalarCountAsync(connection, transaction, "SELECT COUNT(1) FROM dbo.PaymentTransactions WITH (UPDLOCK,HOLDLOCK) WHERE PrintOrderId=@Id AND ISNULL(IsArchived,0)=0 AND InvoiceStatus=N'Paid' AND BalanceRemaining<=0 AND AmountPaid>=NetTotal;", orderId, cancellationToken);
+            if (paidInvoiceCount == 0) return ApiError(StatusCodes.Status409Conflict, "Record full payment on the active invoice before releasing this order.");
+
+            await using (var command = new SqlCommand("UPDATE dbo.PrintOrders SET Status=N'Completed',UpdatedAt=SYSUTCDATETIME() WHERE PrintOrderId=@PrintOrderId AND BranchId=@BranchId AND ISNULL(IsArchived,0)=0;", connection, transaction))
+            {
+                command.Parameters.Add("@PrintOrderId", SqlDbType.Int).Value = orderId;
+                command.Parameters.Add("@BranchId", SqlDbType.Int).Value = actor.BranchId;
+                if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) return ApiError(StatusCodes.Status404NotFound, "The print order is no longer available.");
+            }
+            var details = "PrintOrderId=" + orderId.ToString(CultureInfo.InvariantCulture) + "; Status=Completed; PreviousStatus=" + status;
+            await InsertAuditAsync(connection, transaction, actor, "Print order updated", "PrintOrderId=" + orderId.ToString(CultureInfo.InvariantCulture) + "; Status=Completed", cancellationToken);
+            await InsertAuditAsync(connection, transaction, actor, "Print order released", details, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return Ok(new { success = true, printOrderId = orderId, status = "Completed", released = true });
+        }
+        catch (Exception exception)
+        {
+            return ApiError(StatusCodes.Status500InternalServerError, "The print order could not be released. " + exception.Message);
+        }
+    }
+
     [HttpPost("{orderId:int}/pickup-notification")]
     public async Task<IActionResult> SendPickupNotification(int orderId, [FromBody] PickupNotificationRequest request, CancellationToken cancellationToken)
     {
@@ -230,7 +277,7 @@ public sealed class PrintOrdersController : ControllerBase
 
             var branchId = actor.BranchId;
 
-            var status = request.Status.Trim();
+            var status = orderId.HasValue ? request.Status.Trim() : "Queued";
             if (orderId.HasValue)
             {
                 var existing = await ReadOrderByIdAsync(connection, transaction, orderId.Value, actor.BranchId, cancellationToken);
@@ -239,6 +286,8 @@ public sealed class PrintOrdersController : ControllerBase
                 if (consumed && (existing.MaterialId != request.MaterialId || existing.Quantity != request.Quantity || existing.WidthInches != request.Width || existing.HeightInches != request.Height))
                     return (Conflict(new ApiErrorResponse { Error = "Material, dimensions, and quantity cannot be changed after stock has been consumed for this order." }), 0);
                 if (IsArchived(existing.Status)) status = "Archived|" + RemoveArchivePrefix(status);
+                else if (string.Equals(status, "Completed", StringComparison.OrdinalIgnoreCase) && !string.Equals(existing.Status, "Completed", StringComparison.OrdinalIgnoreCase))
+                    return (Conflict(new ApiErrorResponse { Error = "Use Release / picked up after production is complete and the invoice is fully paid." }), 0);
                 await using var command = new SqlCommand("UPDATE dbo.PrintOrders SET ClientId=@ClientId,MaterialId=@MaterialId,ProductCategory=@Category,Specifications=@Specifications,WidthInches=@Width,HeightInches=@Height,Quantity=@Quantity,ArtworkNotes=@ArtworkNotes,Status=@Status,Subtotal=@Subtotal,DiscountAmount=@Discount,TotalAmount=@Total,DueDate=@DueDate WHERE PrintOrderId=@PrintOrderId AND BranchId=@BranchId;", connection, transaction);
                 AddOrderParameters(command, request, service.Category, material.MaterialName, status, amounts);
                 command.Parameters.Add("@PrintOrderId", SqlDbType.Int).Value = orderId.Value;
@@ -250,15 +299,15 @@ public sealed class PrintOrdersController : ControllerBase
             }
 
             var ticketNumber = "PC-" + DateTime.Now.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
-            await using (var command = new SqlCommand("INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt,CreatedByStaffUserId,BranchId) OUTPUT INSERTED.PrintOrderId VALUES (@TicketNumber,@ClientId,@MaterialId,@Category,@Specifications,@Width,@Height,@Quantity,@ArtworkNotes,@Status,@Subtotal,@Discount,@Total,N'Unpaid',@DueDate,SYSUTCDATETIME(),@CreatedByStaffUserId,@BranchId);", connection, transaction))
+            var usage = MaterialStockLedger.CalculateUsage(material.UnitOfMeasure, request.Width, request.Height, request.Quantity);
+            await MaterialStockLedger.EnsureAvailableAsync(connection, transaction, branchId, material.MaterialId, usage, cancellationToken);
+            await using (var command = new SqlCommand("INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt,CreatedByStaffUserId,BranchId,ProductionStatus) OUTPUT INSERTED.PrintOrderId VALUES (@TicketNumber,@ClientId,@MaterialId,@Category,@Specifications,@Width,@Height,@Quantity,@ArtworkNotes,@Status,@Subtotal,@Discount,@Total,N'Unpaid',@DueDate,SYSUTCDATETIME(),@CreatedByStaffUserId,@BranchId,N'Queued');", connection, transaction))
             {
                 AddOrderParameters(command, request, service.Category, material.MaterialName, status, amounts);
                 command.Parameters.Add("@TicketNumber", SqlDbType.NVarChar, 50).Value = ticketNumber;
                 command.Parameters.Add("@CreatedByStaffUserId", SqlDbType.Int).Value = actor.StaffUserId;
                 command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
                 var newId = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-                var usage = MaterialStockLedger.CalculateUsage(material.UnitOfMeasure, request.Width, request.Height, request.Quantity);
-                await MaterialStockLedger.ConsumeForOrderAsync(connection, transaction, newId, branchId, material.MaterialId, usage, ticketNumber, actor.Username, cancellationToken);
                 await InsertAuditAsync(connection, transaction, actor, "Print order created", "Ticket=" + ticketNumber + "; ClientId=" + request.ClientId.ToString(CultureInfo.InvariantCulture) + "; BranchId=" + branchId.ToString(CultureInfo.InvariantCulture), cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
                 return (CreatedAtAction(nameof(GetOrders), new { }, new { success = true, orderId = newId, ticketNumber }), newId);
@@ -276,7 +325,7 @@ public sealed class PrintOrdersController : ControllerBase
 
     private static async Task<List<PrintOrderDto>> ReadOrdersAsync(SqlConnection connection, int branchId, CancellationToken cancellationToken)
     {
-        const string sql = "SELECT o.PrintOrderId,o.TicketNumber,o.ClientId,o.BranchId,o.MaterialId,LTRIM(RTRIM(CONCAT(c.FirstName,' ',NULLIF(c.MiddleName,''),' ',c.LastName))) AS ClientName,c.EmailAddress AS ClientEmail,o.ProductCategory,m.MaterialName AS MaterialType,m.MaterialName,o.WidthInches,o.HeightInches,o.Quantity,o.ArtworkNotes,o.Status,o.Subtotal,o.DiscountAmount,o.TotalAmount,o.PaymentStatus,o.DueDate,o.CreatedAt FROM dbo.PrintOrders AS o LEFT JOIN dbo.Clients AS c ON c.ClientId=o.ClientId LEFT JOIN dbo.Materials AS m ON m.MaterialId=o.MaterialId WHERE o.BranchId=@BranchId ORDER BY o.CreatedAt DESC;";
+        const string sql = "SELECT o.PrintOrderId,o.TicketNumber,o.ClientId,o.BranchId,o.MaterialId,LTRIM(RTRIM(CONCAT(c.FirstName,' ',NULLIF(c.MiddleName,''),' ',c.LastName))) AS ClientName,c.EmailAddress AS ClientEmail,o.ProductCategory,m.MaterialName AS MaterialType,m.MaterialName,o.WidthInches,o.HeightInches,o.Quantity,o.ArtworkNotes,o.Status,o.Subtotal,o.DiscountAmount,o.TotalAmount,o.PaymentStatus,o.DueDate,o.CreatedAt,o.ProductionStatus,CAST(CASE WHEN EXISTS(SELECT 1 FROM dbo.AuditLogs a WHERE a.Module=N'Print Orders' AND a.Action=N'Print order released' AND a.Details LIKE N'PrintOrderId='+CONVERT(NVARCHAR(20),o.PrintOrderId)+N';%') THEN 1 ELSE 0 END AS BIT) AS IsReleased FROM dbo.PrintOrders AS o LEFT JOIN dbo.Clients AS c ON c.ClientId=o.ClientId LEFT JOIN dbo.Materials AS m ON m.MaterialId=o.MaterialId WHERE o.BranchId=@BranchId ORDER BY o.CreatedAt DESC;";
         var orders = new List<PrintOrderDto>();
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
@@ -380,6 +429,13 @@ public sealed class PrintOrdersController : ControllerBase
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > 0;
     }
 
+    private static async Task<int> ScalarCountAsync(SqlConnection connection, SqlTransaction transaction, string sql, int id, CancellationToken cancellationToken)
+    {
+        await using var command = new SqlCommand(sql, connection, transaction);
+        command.Parameters.Add("@Id", SqlDbType.Int).Value = id;
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+    }
+
     private static async Task<bool> HasDuplicateOrderAsync(SqlConnection connection, SqlTransaction transaction, SavePrintOrderRequest request, string category, int branchId, int? ignoreId, CancellationToken cancellationToken)
     {
         const string sql = "SELECT COUNT(1) FROM dbo.PrintOrders WHERE BranchId=@BranchId AND ClientId=@ClientId AND MaterialId=@MaterialId AND ProductCategory=@Category AND WidthInches=@Width AND HeightInches=@Height AND Quantity=@Quantity AND CreatedAt>=@StartOfToday AND CreatedAt<@StartOfTomorrow AND Status NOT LIKE N'Archived|%' AND Status<>N'Completed' AND (@IgnoreId IS NULL OR PrintOrderId<>@IgnoreId);";
@@ -405,7 +461,7 @@ public sealed class PrintOrdersController : ControllerBase
 
     private static async Task<PrintOrderDto?> ReadOrderByIdAsync(SqlConnection connection, SqlTransaction? transaction, int id, int branchId, CancellationToken cancellationToken)
     {
-        const string sql = "SELECT o.PrintOrderId,o.TicketNumber,o.ClientId,o.BranchId,o.MaterialId,LTRIM(RTRIM(CONCAT(c.FirstName,' ',NULLIF(c.MiddleName,''),' ',c.LastName))) AS ClientName,c.EmailAddress AS ClientEmail,o.ProductCategory,m.MaterialName AS MaterialType,m.MaterialName,o.WidthInches,o.HeightInches,o.Quantity,o.ArtworkNotes,o.Status,o.Subtotal,o.DiscountAmount,o.TotalAmount,o.PaymentStatus,o.DueDate,o.CreatedAt FROM dbo.PrintOrders AS o LEFT JOIN dbo.Clients AS c ON c.ClientId=o.ClientId LEFT JOIN dbo.Materials AS m ON m.MaterialId=o.MaterialId WHERE o.PrintOrderId=@PrintOrderId AND o.BranchId=@BranchId;";
+        const string sql = "SELECT o.PrintOrderId,o.TicketNumber,o.ClientId,o.BranchId,o.MaterialId,LTRIM(RTRIM(CONCAT(c.FirstName,' ',NULLIF(c.MiddleName,''),' ',c.LastName))) AS ClientName,c.EmailAddress AS ClientEmail,o.ProductCategory,m.MaterialName AS MaterialType,m.MaterialName,o.WidthInches,o.HeightInches,o.Quantity,o.ArtworkNotes,o.Status,o.Subtotal,o.DiscountAmount,o.TotalAmount,o.PaymentStatus,o.DueDate,o.CreatedAt,o.ProductionStatus,CAST(CASE WHEN EXISTS(SELECT 1 FROM dbo.AuditLogs a WHERE a.Module=N'Print Orders' AND a.Action=N'Print order released' AND a.Details LIKE N'PrintOrderId='+CONVERT(NVARCHAR(20),o.PrintOrderId)+N';%') THEN 1 ELSE 0 END AS BIT) AS IsReleased FROM dbo.PrintOrders AS o LEFT JOIN dbo.Clients AS c ON c.ClientId=o.ClientId LEFT JOIN dbo.Materials AS m ON m.MaterialId=o.MaterialId WHERE o.PrintOrderId=@PrintOrderId AND o.BranchId=@BranchId;";
         await using var command = new SqlCommand(sql, connection, transaction);
         command.Parameters.Add("@PrintOrderId", SqlDbType.Int).Value = id;
         command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
@@ -477,7 +533,7 @@ public sealed class PrintOrdersController : ControllerBase
         if (request.Discount < 0m) return new ApiErrorResponse { Error = "Enter a non-negative discount amount.", Field = "Discount" };
         if (request.DueDate == default) return new ApiErrorResponse { Error = "Select a due date for the print order.", Field = "DueDate" };
         if (string.IsNullOrWhiteSpace(request.Status)) return new ApiErrorResponse { Error = "Select an initial order status.", Field = "Status" };
-        if (!new[] { "Pending", "In Production", "Ready for Pickup", "Completed" }.Contains(request.Status.Trim(), StringComparer.OrdinalIgnoreCase)) return new ApiErrorResponse { Error = "The selected order status is not supported.", Field = "Status" };
+        if (!new[] { "Queued", "Pending", "Printing", "In Production", "Ready for Pickup", "Completed" }.Contains(request.Status.Trim(), StringComparer.OrdinalIgnoreCase)) return new ApiErrorResponse { Error = "The selected order status is not supported.", Field = "Status" };
         if (request.ArtworkNotes.Trim().Length > 500) return new ApiErrorResponse { Error = "Artwork notes must be 500 characters or fewer.", Field = "ArtworkNotes" };
         return null;
     }
@@ -537,7 +593,7 @@ public sealed class PrintOrdersController : ControllerBase
             ClientName = StringValue(reader, 5), ClientEmail = StringValue(reader, 6), ProductCategory = StringValue(reader, 7), MaterialType = StringValue(reader, 8), MaterialName = StringValue(reader, 9),
             WidthInches = DecimalValue(reader, 10), HeightInches = DecimalValue(reader, 11), Quantity = IntValue(reader, 12), ArtworkNotes = StringValue(reader, 13), Status = StringValue(reader, 14),
             Subtotal = DecimalValue(reader, 15), DiscountAmount = DecimalValue(reader, 16), TotalAmount = DecimalValue(reader, 17), PaymentStatus = StringValue(reader, 18),
-            DueDate = reader.IsDBNull(19) ? null : reader.GetDateTime(19), CreatedAt = reader.IsDBNull(20) ? null : reader.GetDateTime(20)
+            DueDate = reader.IsDBNull(19) ? null : reader.GetDateTime(19), CreatedAt = reader.IsDBNull(20) ? null : reader.GetDateTime(20), ProductionStatus = StringValue(reader, 21), IsReleased = reader.GetBoolean(22)
         };
     }
 
@@ -608,7 +664,11 @@ public sealed class PrintOrdersController : ControllerBase
         public string PaymentStatus { get; set; } = string.Empty;
         public DateTime? DueDate { get; set; }
         public DateTime? CreatedAt { get; set; }
+        public string ProductionStatus { get; set; } = string.Empty;
+        public bool IsReleased { get; set; }
     }
+
+    public sealed class ReleaseOrderRequest { public int StaffUserId { get; set; } }
 
     public sealed class ClientOption
     {

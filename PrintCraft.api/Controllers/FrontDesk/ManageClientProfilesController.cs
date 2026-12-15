@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
+using PrintCraft.api.Services;
 using PrintCraft.infrastructure.data;
 
 namespace PrintCraft.api.Controllers.FrontDesk;
@@ -132,11 +133,13 @@ ORDER BY c.FirstName,c.LastName;";
         try
         {
             await using var connection = await OpenTenantConnectionAsync(cancellationToken);
+            var canUseActions = await CanUseActionsAsync(connection, cancellationToken);
             var validation = Validate(request);
             if (!validation.IsValid) return BadRequest(validation);
             if (await IsDuplicateAsync(connection, request, 0, cancellationToken))
                 return Conflict(new ClientValidationResponse { IsValid = false, Duplicate = true, Message = "A client with the same name, email, or contact number already exists." });
-            if (!await IsTierAvailableAsync(connection, request.TierId, cancellationToken)) return BadRequest(new ClientApiErrorResponse { Error = "The selected client tier is no longer active. Refresh the tier list and try again." });
+            if (canUseActions && !await IsTierAvailableAsync(connection, request.TierId, cancellationToken)) return BadRequest(new ClientApiErrorResponse { Error = "The selected client tier is no longer active. Refresh the tier list and try again." });
+            if (!canUseActions) request.TierId = null;
             const string sql = @"INSERT dbo.Clients (ClientCode,FirstName,MiddleName,LastName,CompanyName,ContactNumber,EmailAddress,Address,LoyaltyPoints,TierId,IsActive,CreatedAt)
 OUTPUT INSERTED.ClientId VALUES (@ClientCode,@FirstName,NULLIF(@MiddleName,N''),@LastName,@CompanyName,@ContactNumber,@EmailAddress,@Address,0,@TierId,1,SYSUTCDATETIME());";
             await using var command = new SqlCommand(sql, connection);
@@ -157,16 +160,20 @@ OUTPUT INSERTED.ClientId VALUES (@ClientCode,@FirstName,NULLIF(@MiddleName,N''),
         try
         {
             await using var connection = await OpenTenantConnectionAsync(cancellationToken);
+            var canUseActions = await CanUseActionsAsync(connection, cancellationToken);
             var validation = Validate(request);
             if (!validation.IsValid) return BadRequest(validation);
             if (await IsDuplicateAsync(connection, request, clientId, cancellationToken))
                 return Conflict(new ClientValidationResponse { IsValid = false, Duplicate = true, Message = "A client with the same name, email, or contact number already exists." });
-            if (!await IsTierAvailableAsync(connection, request.TierId, cancellationToken)) return BadRequest(new ClientApiErrorResponse { Error = "The selected client tier is no longer active. Refresh the tier list and try again." });
+            if (canUseActions && !await IsTierAvailableAsync(connection, request.TierId, cancellationToken)) return BadRequest(new ClientApiErrorResponse { Error = "The selected client tier is no longer active. Refresh the tier list and try again." });
             const string sql = @"UPDATE dbo.Clients SET FirstName=@FirstName,MiddleName=NULLIF(@MiddleName,N''),LastName=@LastName,
-CompanyName=@CompanyName,ContactNumber=@ContactNumber,EmailAddress=@EmailAddress,Address=@Address,LoyaltyPoints=@LoyaltyPoints,TierId=@TierId
+CompanyName=@CompanyName,ContactNumber=@ContactNumber,EmailAddress=@EmailAddress,Address=@Address,
+LoyaltyPoints=CASE WHEN @CanUseActions=1 THEN @LoyaltyPoints ELSE LoyaltyPoints END,
+TierId=CASE WHEN @CanUseActions=1 THEN @TierId ELSE TierId END
 WHERE ClientId=@ClientId;";
             await using var command = new SqlCommand(sql, connection);
             AddClientParameters(command, request);
+            command.Parameters.Add("@CanUseActions", SqlDbType.Bit).Value = canUseActions;
             command.Parameters.Add("@ClientId", SqlDbType.Int).Value = clientId;
             if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) return NotFound(new ClientApiErrorResponse { Error = "The client profile no longer exists." });
             return Ok(new ClientMutationResponse { ClientId = clientId });
@@ -244,6 +251,12 @@ WHERE o.ClientId=@ClientId ORDER BY o.CreatedAt DESC;";
         var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         return connection;
+    }
+
+    private async Task<bool> CanUseActionsAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        var actor = await FrontDeskBranchScope.FromHeaderAsync(Request, connection, null, cancellationToken);
+        return actor != null && await SubscriptionFeatureAccess.CanUseActionsAsync(connection, actor.BranchId, null, cancellationToken);
     }
 
     private static ClientValidationResponse Validate(ClientProfileRequest? request)

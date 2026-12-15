@@ -2,6 +2,7 @@ using System.Data;
 using System.Globalization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
+using PrintCraft.api.Services;
 
 namespace PrintCraft.api.Controllers.BranchManager;
 
@@ -57,6 +58,7 @@ WHERE r.RequestId=@Id AND r.BranchId=@BranchId AND r.Status=N'Pending';";
                 orderStatus = Text(reader, 10); productionStatus = Text(reader, 11); productionStarted = !reader.IsDBNull(12);
                 if (hasPayment) { paymentId = Integer(reader, 4); orderId = Integer(reader, 5); paid = Decimal(reader, 6); netTotal = Decimal(reader, 7); multiplier = reader.IsDBNull(8) ? 1m : Decimal(reader, 8); clientId = Integer(reader, 9); }
             }
+            var canUseActions = await SubscriptionFeatureAccess.CanUseActionsAsync(manager.Connection, manager.BranchId, transaction, cancellationToken);
             if (request.Decision == "Approved")
             {
                 if (!hasPayment) return BadRequest(new { error = "The invoice was not found in this branch." });
@@ -78,11 +80,18 @@ WHERE r.RequestId=@Id AND r.BranchId=@BranchId AND r.Status=N'Pending';";
                     {
                         Add(update, "@PaymentId", SqlDbType.Int, paymentId); Add(update, "@OrderId", SqlDbType.Int, orderId); Add(update, "@BranchId", SqlDbType.Int, manager.BranchId); Add(update, "@Amount", SqlDbType.Decimal, -amount); Add(update, "@Reference", SqlDbType.NVarChar, "OV-" + requestId.ToString("D6", CultureInfo.InvariantCulture), 50); Add(update, "@Actor", SqlDbType.NVarChar, manager.Username, 80); Add(update, "@Remaining", SqlDbType.Decimal, remainingPaid); Add(update, "@Status", SqlDbType.NVarChar, invoiceStatus, 30); await update.ExecuteNonQueryAsync(cancellationToken);
                     }
-                    var points = Convert.ToInt32(Math.Floor(Math.Floor(amount / 100m) * multiplier), CultureInfo.InvariantCulture);
-                    await using (var loyalty = new SqlCommand(@"UPDATE c SET LoyaltyPoints=CASE WHEN c.LoyaltyPoints>=@Points THEN c.LoyaltyPoints-@Points ELSE 0 END,LifetimeSpend=CASE WHEN ISNULL(c.LifetimeSpend,0)>=@Amount THEN ISNULL(c.LifetimeSpend,0)-@Amount ELSE 0 END FROM dbo.Clients c WHERE c.ClientId=@ClientId;
-IF @Points>0 INSERT dbo.LoyaltyTransactions(ClientId,PrintOrderId,PaymentTransactionId,Points,TransactionType,Details,CreatedAt) VALUES(@ClientId,@OrderId,@PaymentId,-@Points,N'Refund Reversal',@Details,SYSUTCDATETIME());", manager.Connection, transaction))
+                    var points = canUseActions ? Convert.ToInt32(Math.Floor(Math.Floor(amount / 100m) * multiplier), CultureInfo.InvariantCulture) : 0;
+                    if (canUseActions)
                     {
-                        Add(loyalty, "@Points", SqlDbType.Int, points); Add(loyalty, "@Amount", SqlDbType.Decimal, amount); Add(loyalty, "@ClientId", SqlDbType.Int, clientId); Add(loyalty, "@OrderId", SqlDbType.Int, orderId); Add(loyalty, "@PaymentId", SqlDbType.Int, paymentId); Add(loyalty, "@Details", SqlDbType.NVarChar, "Refund reversal " + invoiceCode, 200); await loyalty.ExecuteNonQueryAsync(cancellationToken);
+                        await using (var loyalty = new SqlCommand(@"UPDATE c SET LoyaltyPoints=CASE WHEN c.LoyaltyPoints>=@Points THEN c.LoyaltyPoints-@Points ELSE 0 END,LifetimeSpend=CASE WHEN ISNULL(c.LifetimeSpend,0)>=@Amount THEN ISNULL(c.LifetimeSpend,0)-@Amount ELSE 0 END FROM dbo.Clients c WHERE c.ClientId=@ClientId;
+IF @Points>0 INSERT dbo.LoyaltyTransactions(ClientId,PrintOrderId,PaymentTransactionId,Points,TransactionType,Details,CreatedAt) VALUES(@ClientId,@OrderId,@PaymentId,-@Points,N'Refund Reversal',@Details,SYSUTCDATETIME());", manager.Connection, transaction))
+                        {
+                            Add(loyalty, "@Points", SqlDbType.Int, points); Add(loyalty, "@Amount", SqlDbType.Decimal, amount); Add(loyalty, "@ClientId", SqlDbType.Int, clientId); Add(loyalty, "@OrderId", SqlDbType.Int, orderId); Add(loyalty, "@PaymentId", SqlDbType.Int, paymentId); Add(loyalty, "@Details", SqlDbType.NVarChar, "Refund reversal " + invoiceCode, 200); await loyalty.ExecuteNonQueryAsync(cancellationToken);
+                        }
+                    }
+                    else await using (var lifetimeSpend = new SqlCommand("UPDATE dbo.Clients SET LifetimeSpend=CASE WHEN ISNULL(LifetimeSpend,0)>=@Amount THEN ISNULL(LifetimeSpend,0)-@Amount ELSE 0 END WHERE ClientId=@ClientId;", manager.Connection, transaction))
+                    {
+                        Add(lifetimeSpend, "@Amount", SqlDbType.Decimal, amount); Add(lifetimeSpend, "@ClientId", SqlDbType.Int, clientId); await lifetimeSpend.ExecuteNonQueryAsync(cancellationToken);
                     }
                 }
                 else return BadRequest(new { error = "Unsupported request type." });

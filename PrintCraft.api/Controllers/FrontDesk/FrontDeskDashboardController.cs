@@ -17,9 +17,15 @@ public sealed class FrontDeskDashboardController : ControllerBase
     }
 
     [HttpGet]
-    public async Task<IActionResult> GetDashboard([FromQuery] string period = "Today", CancellationToken cancellationToken = default)
+    public async Task<IActionResult> GetDashboard([FromQuery] string period = "Today", [FromQuery] DateTime? fromDate = null, [FromQuery] DateTime? toDate = null, CancellationToken cancellationToken = default)
     {
-        if (!DashboardDateRange.TryFor(period, out var dateRange))
+        DashboardDateRange dateRange;
+        if (fromDate.HasValue || toDate.HasValue)
+        {
+            if (!DashboardDateRange.TryForDates(fromDate, toDate, out dateRange))
+                return BadRequest("Choose a valid From and To date range.");
+        }
+        else if (!DashboardDateRange.TryFor(period, out dateRange))
             return BadRequest("Choose Today, Last 7 Days, This Month, or All Time.");
         try
         {
@@ -72,10 +78,45 @@ public sealed class FrontDeskDashboardController : ControllerBase
             }
 
             var complaintArchiveFilter = await HasColumnAsync(connection, "FeedbackComplaints", "IsArchived", cancellationToken) ? " AND IsArchived=0" : string.Empty;
-            await using (var command = new SqlCommand("SELECT COUNT(1) FROM dbo.FeedbackComplaints WHERE BranchId=@BranchId AND Type=N'Complaint' AND ResolutionStatus=N'Pending'" + complaintArchiveFilter + ";", connection))
+            var feedbackDateFilter = dateRange.Start.HasValue ? " AND CreatedAt>=@StartDate AND CreatedAt<@EndDate" : string.Empty;
+            await using (var command = new SqlCommand("SELECT COUNT(1) FROM dbo.FeedbackComplaints WHERE BranchId=@BranchId AND Type=N'Complaint' AND ResolutionStatus=N'Pending'" + complaintArchiveFilter + feedbackDateFilter + ";", connection))
             {
                 command.Parameters.Add("@BranchId", System.Data.SqlDbType.Int).Value = actor.BranchId;
+                AddDateRange(command, dateRange);
                 data.OpenComplaintCount = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+            }
+
+            var clientDateFilter = dateRange.Start.HasValue ? "@HasDateRange=1 AND CreatedAt>=@StartDate AND CreatedAt<@EndDate" : "@HasDateRange=0";
+            var activeClientDateFilter = dateRange.Start.HasValue ? " AND o.CreatedAt>=@StartDate AND o.CreatedAt<@EndDate" : string.Empty;
+            var clientSql = "SELECT COUNT(1),COALESCE(SUM(CASE WHEN IsActive=1 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN " + clientDateFilter + " THEN 1 ELSE 0 END),0),(SELECT COUNT(DISTINCT o.ClientId) FROM dbo.PrintOrders o INNER JOIN dbo.Clients activeClient ON activeClient.ClientId=o.ClientId WHERE o.BranchId=@BranchId AND activeClient.IsActive=1 AND o.Status NOT LIKE N'Archived|%'" + activeClientDateFilter + ") FROM dbo.Clients;";
+            await using (var command = new SqlCommand(clientSql, connection))
+            {
+                command.Parameters.Add("@BranchId", System.Data.SqlDbType.Int).Value = actor.BranchId;
+                command.Parameters.Add("@HasDateRange", System.Data.SqlDbType.Bit).Value = dateRange.Start.HasValue;
+                AddDateRange(command, dateRange);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    data.TotalClients = reader.GetInt32(0);
+                    data.ActiveClients = reader.GetInt32(1);
+                    data.NewClients = reader.GetInt32(2);
+                    data.ActiveClientsInRange = reader.GetInt32(3);
+                }
+            }
+
+            var feedbackDateClause = dateRange.Start.HasValue ? " AND CreatedAt>=@StartDate AND CreatedAt<@EndDate" : string.Empty;
+            var feedbackArchiveClause = await HasColumnAsync(connection, "FeedbackComplaints", "IsArchived", cancellationToken) ? " AND ISNULL(IsArchived,0)=0" : string.Empty;
+            var feedbackSql = "SELECT COUNT(CASE WHEN ISNULL(ResolutionStatus,N'')<>N'Resolved' THEN 1 END),COUNT(1) FROM dbo.FeedbackComplaints WHERE BranchId=@BranchId" + feedbackArchiveClause + feedbackDateClause + ";";
+            await using (var command = new SqlCommand(feedbackSql, connection))
+            {
+                command.Parameters.Add("@BranchId", System.Data.SqlDbType.Int).Value = actor.BranchId;
+                AddDateRange(command, dateRange);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    data.OpenFeedbackCount = reader.GetInt32(0);
+                    data.TotalFeedbackCount = reader.GetInt32(1);
+                }
             }
 
             var invoiceStatusFilter = hasInvoiceStatusColumn
@@ -117,6 +158,7 @@ OUTER APPLY (SELECT SUM(CASE WHEN " + invoiceStatusFilter + @" THEN AmountPaid E
                     });
                 }
             }
+
             }
 
             const string activitySql = @"SELECT TOP (3) ActivityTitle,ActivityDetail,ActivityAt FROM (
@@ -192,6 +234,18 @@ internal sealed class DashboardDateRange
             default: range = new DashboardDateRange(null, null); return false;
         }
     }
+
+    public static bool TryForDates(DateTime? fromDate, DateTime? toDate, out DashboardDateRange range)
+    {
+        if (!fromDate.HasValue || !toDate.HasValue || fromDate.Value.Date > toDate.Value.Date || toDate.Value.Date >= DateTime.MaxValue.Date)
+        {
+            range = new DashboardDateRange(null, null);
+            return false;
+        }
+
+        range = new DashboardDateRange(fromDate.Value.Date, toDate.Value.Date.AddDays(1));
+        return true;
+    }
 }
 
 public sealed class DashboardResponse
@@ -205,6 +259,12 @@ public sealed class DashboardResponse
     public decimal TodaysRevenue { get; set; }
     public int PendingEnquiryCount { get; set; }
     public int OpenComplaintCount { get; set; }
+    public int TotalClients { get; set; }
+    public int ActiveClients { get; set; }
+    public int NewClients { get; set; }
+    public int ActiveClientsInRange { get; set; }
+    public int OpenFeedbackCount { get; set; }
+    public int TotalFeedbackCount { get; set; }
     public List<DashboardOrder> Orders { get; set; } = new();
     public List<DashboardActivity> Activities { get; set; } = new();
 }

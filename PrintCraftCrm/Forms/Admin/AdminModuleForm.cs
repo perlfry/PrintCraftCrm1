@@ -4,6 +4,7 @@ using System.Data;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
 
 namespace PrintCraftCrm.Forms.Admin
 {
@@ -36,7 +37,13 @@ namespace PrintCraftCrm.Forms.Admin
 
         protected AdminModuleForm(DataRow user, LoginForm login, string title, string module, string[] tabs) : base(user, login, title)
         {
-            this.title = title; this.module = module; this.tabs = tabs; activeTab = tabs[0]; BuildPage(); LoadRows();
+            this.title = title; this.module = module; this.tabs = tabs; activeTab = tabs[0];
+            if (module == "branches" && !SubscriptionFeatureGate.CanUseBranching || (module == "promos" || module == "loyalty") && !SubscriptionFeatureGate.CanUseActions)
+            {
+                PageHost.Visible = false;
+                return;
+            }
+            BuildPage(); LoadRows();
         }
 
         protected override void BuildPage()

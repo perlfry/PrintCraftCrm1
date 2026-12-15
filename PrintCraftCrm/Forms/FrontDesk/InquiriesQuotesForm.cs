@@ -124,8 +124,10 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var topBar = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(20, 0, 20, 0), Margin = Padding.Empty };
             var operatorName = SaaSThemeHelper.FrontDeskTheme.GetOperatorName(currentUser) + " · Front Desk";
             var badge = new BorderPanel { Size = new Size(258, 34), Radius = 18, BackColor = Color.FromArgb(30, 41, 59), BorderColor = Color.FromArgb(51, 65, 85), Anchor = AnchorStyles.Top | AnchorStyles.Right, Location = new Point(0, 15) };
-            badge.Controls.Add(new Label { Text = operatorName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent, Tag = "FrontDeskOperatorBadge" });
-            var signOut = new Button { Text = "Sign Out", Size = new Size(88, 34), Location = new Point(0, 15), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
+            var lblUserBadge = new Label { Text = operatorName, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, AutoEllipsis = true, Padding = new Padding(8, 0, 8, 0), UseMnemonic = false, BackColor = Color.Transparent };
+            SaaSThemeHelper.FrontDeskTheme.ProtectOperatorBadge(this, lblUserBadge);
+            badge.Controls.Add(lblUserBadge);
+            var signOut = new Button { Text = "Sign Out", Size = new Size(115, 36), MinimumSize = new Size(115, 36), AutoEllipsis = false, Location = new Point(0, 14), Anchor = AnchorStyles.Top | AnchorStyles.Right, FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Blue, Font = new Font("Segoe UI", 8F, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
             signOut.FlatAppearance.BorderColor = Border;
             signOut.FlatAppearance.BorderSize = 1;
             signOut.Click += delegate { ReturnToLogin(); };
@@ -159,6 +161,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             enquiryMaterial = AddMaterialSelector("Material");
             enquirySpecifications = AddPresetSelector("Print Size / Finish", new[] { "A4 tri-fold · 170gsm gloss", "A5 · 250gsm matte", "A3 · 128gsm gloss", "12 x 18 in · standard finish", "24 x 36 in · outdoor finish", "Custom size · confirm with customer" });
             enquiryQuantity = AddPresetSelector("Quantity", new[] { "1 piece", "10 pieces", "50 pieces", "100 pieces", "250 pieces", "500 pieces", "1,000 pieces", "2,000 pieces", "Custom quantity" });
+            enquiryQuantity.DropDownStyle = ComboBoxStyle.DropDown;
             enquiryCost = AddNumberField("Estimated Total (PHP)", 155, 0, 100000000, 2);
             enquiryStatus = AddComboField("Status", new[] { "New", "Quoted", "Follow-Up", "Converted" });
             enquiryFollowUp = AddDateField("Follow-Up Date");

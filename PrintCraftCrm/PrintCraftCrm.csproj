@@ -49,6 +49,7 @@
   <ItemGroup>
     <Compile Include="Data\CloudSyncService.cs" />
     <Compile Include="Data\FrontDeskRepository.cs" />
+    <Compile Include="Data\SubscriptionFeatureGate.cs" />
     <Compile Include="Data\TenantContext.cs" />
     <Compile Include="Forms\Admin\AdminFormBase.cs">
       <SubType>Form</SubType>

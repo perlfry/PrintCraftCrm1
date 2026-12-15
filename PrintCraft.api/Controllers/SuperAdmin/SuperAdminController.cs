@@ -103,13 +103,14 @@ WHERE u.Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Product
         {
             ValidateCredential(request, true);
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
-            await using var transaction = await context.Connection.BeginTransactionAsync(cancellationToken);
+            await using var transaction = await context.Connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
             if (request.Role != "Admin")
             {
                 await using var branch = new SqlCommand("SELECT COUNT(1) FROM dbo.Branches WHERE BranchId=@BranchId AND Status=N'Active';", context.Connection, (SqlTransaction)transaction);
                 Add(branch, "@BranchId", SqlDbType.Int, request.BranchId);
                 if (Convert.ToInt32(await branch.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) != 1) throw new InvalidOperationException("Assign this account to an active branch.");
             }
+            await ValidateCompanySeatAvailabilityAsync(context.Connection, (SqlTransaction)transaction, 0, cancellationToken);
             var first = FirstName(request.FullName);
             var last = LastName(request.FullName);
             const string sql = @"INSERT dbo.Users(Username,PasswordHash,FullName,EmailAddress,BranchId,Role,IsActive,RequireTwoFactor) VALUES(@Username,@Password,@FullName,@Email,@BranchId,@Role,1,@RequireTwoFactor);
@@ -137,20 +138,22 @@ INSERT dbo.StaffUsers(Username,PasswordHash,FirstName,MiddleName,LastName,RoleNa
         {
             ValidateCredential(request, false);
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
-            await using var transaction = await context.Connection.BeginTransactionAsync(cancellationToken);
+            await using var transaction = await context.Connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
             if (request.Role != "Admin")
             {
                 await using var branch = new SqlCommand("SELECT COUNT(1) FROM dbo.Branches WHERE BranchId=@BranchId AND Status=N'Active';", context.Connection, (SqlTransaction)transaction);
                 Add(branch, "@BranchId", SqlDbType.Int, request.BranchId);
                 if (Convert.ToInt32(await branch.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) != 1) throw new InvalidOperationException("Assign this account to an active branch.");
             }
-            string oldUsername;
-            await using (var find = new SqlCommand("SELECT Username FROM dbo.Users WHERE UserId=@Id AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk');", context.Connection, (SqlTransaction)transaction))
+            string oldUsername; bool wasActive;
+            await using (var find = new SqlCommand("SELECT Username,IsActive FROM dbo.Users WHERE UserId=@Id AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk');", context.Connection, (SqlTransaction)transaction))
             {
                 Add(find, "@Id", SqlDbType.Int, userId);
-                oldUsername = Convert.ToString(await find.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) ?? string.Empty;
-                if (oldUsername.Length == 0) throw new InvalidOperationException("The selected account no longer exists.");
+                await using var reader = await find.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("The selected account no longer exists.");
+                oldUsername = Text(reader, 0); wasActive = !reader.IsDBNull(1) && reader.GetBoolean(1);
             }
+            if (wasActive) await ValidateCompanySeatAvailabilityAsync(context.Connection, (SqlTransaction)transaction, userId, cancellationToken);
             const string sql = @"UPDATE dbo.Users SET Username=@Username,FullName=@FullName,EmailAddress=@Email,Role=@Role,BranchId=@BranchId,RequireTwoFactor=@RequireTwoFactor,PasswordHash=CASE WHEN @HasPassword=1 THEN @Password ELSE PasswordHash END WHERE UserId=@Id AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk');
 IF EXISTS(SELECT 1 FROM dbo.StaffUsers WHERE Username=@OldUsername)
  UPDATE dbo.StaffUsers SET Username=@Username,FirstName=@First,LastName=@Last,RoleName=@StaffRole,PasswordHash=CASE WHEN @HasPassword=1 THEN @Password ELSE PasswordHash END WHERE Username=@OldUsername;
@@ -180,22 +183,42 @@ ELSE IF @HasPassword=1
         try
         {
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
-            await using var transaction = await context.Connection.BeginTransactionAsync(cancellationToken);
-            string target;
-            await using (var find = new SqlCommand("SELECT Username FROM dbo.Users WHERE UserId=@Id AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk');", context.Connection, (SqlTransaction)transaction))
+            await using var transaction = await context.Connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
+            string target; bool wasActive;
+            await using (var find = new SqlCommand("SELECT Username,IsActive FROM dbo.Users WHERE UserId=@Id AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk');", context.Connection, (SqlTransaction)transaction))
             {
-                Add(find, "@Id", SqlDbType.Int, userId); target = Convert.ToString(await find.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) ?? string.Empty;
-                if (target.Length == 0) throw new InvalidOperationException("The selected account no longer exists.");
+                Add(find, "@Id", SqlDbType.Int, userId);
+                await using var reader = await find.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("The selected account no longer exists.");
+                target = Text(reader, 0); wasActive = !reader.IsDBNull(1) && reader.GetBoolean(1);
             }
+            if (request.IsActive && !wasActive) await ValidateCompanySeatAvailabilityAsync(context.Connection, (SqlTransaction)transaction, userId, cancellationToken);
             await using (var command = new SqlCommand("UPDATE dbo.Users SET IsActive=@Active WHERE UserId=@Id; UPDATE dbo.StaffUsers SET IsActive=@Active WHERE Username=@Username;", context.Connection, (SqlTransaction)transaction))
             {
                 Add(command, "@Active", SqlDbType.Bit, request.IsActive); Add(command, "@Id", SqlDbType.Int, userId); Add(command, "@Username", SqlDbType.NVarChar, target, 80); await command.ExecuteNonQueryAsync(cancellationToken);
             }
+
             await AddAuditAsync(context.Connection, (SqlTransaction)transaction, context, "Admin Credentials", request.IsActive ? "Account activated" : "Account suspended", (request.IsActive ? "Activated " : "Suspended ") + target + ".", cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return Ok(new { message = "Account status updated." });
         }
         catch (Exception exception) { return ServiceError(exception, "Account status update failed"); }
+    }
+
+    private static async Task ValidateCompanySeatAvailabilityAsync(SqlConnection connection, SqlTransaction transaction, int exceptUserId, CancellationToken cancellationToken)
+    {
+        int seatLimit;
+        await using (var subscription = new SqlCommand("SELECT TOP(1) SeatLimit FROM dbo.Subscriptions WITH(UPDLOCK,HOLDLOCK) WHERE BillingStatus=N'Active' AND RenewalDate>=CONVERT(date,GETDATE()) ORDER BY RenewalDate DESC,SubscriptionId DESC;", connection, transaction))
+        {
+            var value = await subscription.ExecuteScalarAsync(cancellationToken);
+            if (value == null || value == DBNull.Value) throw new InvalidOperationException("An active company subscription is required before assigning users.");
+            seatLimit = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+        }
+        if (seatLimit < 0) return;
+        await using var activeUsers = new SqlCommand("SELECT COUNT(1) FROM dbo.Users WITH(UPDLOCK,HOLDLOCK) WHERE IsActive=1 AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk') AND UserId<>@UserId;", connection, transaction);
+        Add(activeUsers, "@UserId", SqlDbType.Int, exceptUserId);
+        var activeCount = Convert.ToInt32(await activeUsers.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        if (activeCount >= seatLimit) throw new InvalidOperationException("The company subscription active-user seat limit has been reached.");
     }
 
     [HttpPut("credentials/{userId:int}/password")]
@@ -276,11 +299,15 @@ ELSE IF @HasPassword=1
         try
         {
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
-            const string sql = @"SELECT s.SubscriptionId,s.BranchId,b.BranchName,s.PlanTier,s.MonthlyFee,s.BillingCycle,s.SeatLimit,
-(SELECT COUNT(1) FROM dbo.Users u WHERE u.BranchId=s.BranchId AND u.IsActive=1) AS AssignedSeats,
+            const string sql = @"SELECT TOP(1) s.SubscriptionId,s.BranchId,
+CASE @CompanyId WHEN 1 THEN N'Tenant A (PrintCraft Main)' WHEN 2 THEN N'Tenant B (ApexPrint Solutions)' WHEN 3 THEN N'Tenant C (MetroPress Print Group · Multi-Branch)' ELSE b.BranchName END AS CompanyName,
+s.PlanTier,s.MonthlyFee,s.BillingCycle,s.SeatLimit,
+(SELECT COUNT(1) FROM dbo.Users u WHERE u.IsActive=1 AND u.Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk')) AS AssignedSeats,
 CASE WHEN s.BillingStatus IN(N'Paused',N'Cancelled') THEN s.BillingStatus WHEN s.RenewalDate<=DATEADD(day,14,CONVERT(date,GETDATE())) THEN N'Renewal due' ELSE N'Active' END AS DisplayStatus,s.RenewalDate
-FROM dbo.Subscriptions s INNER JOIN dbo.Branches b ON b.BranchId=s.BranchId ORDER BY b.BranchName;";
+FROM dbo.Subscriptions s INNER JOIN dbo.Branches b ON b.BranchId=s.BranchId
+ORDER BY CASE WHEN s.BranchId=(SELECT TOP(1) BranchId FROM dbo.Branches ORDER BY CASE WHEN BranchCode IN(N'MAIN',N'BR-B01',N'BR-C01') THEN 0 ELSE 1 END,CASE WHEN Status=N'Active' THEN 0 ELSE 1 END,BranchId) THEN 0 ELSE 1 END,CASE WHEN s.BillingStatus=N'Active' THEN 0 ELSE 1 END,s.RenewalDate DESC,s.SubscriptionId DESC;";
             await using var command = new SqlCommand(sql, context.Connection);
+            Add(command, "@CompanyId", SqlDbType.Int, context.CompanyId);
             return Ok(await ReadListAsync(command, r => new SubscriptionRecord { SubscriptionId = Integer(r, 0), BranchId = Integer(r, 1), BranchName = Text(r, 2), PlanTier = Text(r, 3), MonthlyFee = Decimal(r, 4), BillingCycle = Text(r, 5), SeatLimit = Integer(r, 6), AssignedSeats = Integer(r, 7), BillingStatus = Text(r, 8), RenewalDate = NullableDate(r, 9) }, cancellationToken));
         }
         catch (Exception exception) { return ServiceError(exception, "Subscription list service operation failed"); }
@@ -307,15 +334,20 @@ FROM dbo.SubscriptionPlans p ORDER BY CASE p.PlanTier WHEN N'Starter' THEN 1 WHE
         try
         {
             if (request.MonthlyPrice < 0m || request.MonthlyPrice > 100000000m) throw new ArgumentException("Enter a monthly price between 0 and PHP 100,000,000.");
-            if (request.SeatLimit < 1 || request.SeatLimit > 10000) throw new ArgumentException("Seat limit must be between 1 and 10,000.");
+            if (request.SeatLimit < -1 || request.SeatLimit > 10000) throw new ArgumentException("Seat limit must be -1 (unlimited) or between 1 and 10,000.");
             if (string.IsNullOrWhiteSpace(request.Description) || request.Description.Trim().Length > 250) throw new ArgumentException("Enter a plan description up to 250 characters.");
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
-            await using var transaction = await context.Connection.BeginTransactionAsync(cancellationToken);
-            await using (var update = new SqlCommand("UPDATE dbo.SubscriptionPlans SET MonthlyPrice=@Price,SeatLimit=@Seats,Description=@Description,IsActive=@Active WHERE PlanId=@Id;", context.Connection, (SqlTransaction)transaction))
+            await using var transaction = await context.Connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+            await using (var update = new SqlCommand("UPDATE dbo.SubscriptionPlans SET MonthlyPrice=@Price,SeatLimit=CASE PlanTier WHEN N'Starter' THEN 30 WHEN N'Growth' THEN 50 WHEN N'Enterprise' THEN -1 ELSE @Seats END,Description=@Description,IsActive=CASE WHEN PlanTier IN(N'Starter',N'Growth',N'Enterprise') THEN 1 ELSE @Active END WHERE PlanId=@Id;", context.Connection, (SqlTransaction)transaction))
             {
                 Add(update, "@Price", SqlDbType.Decimal, request.MonthlyPrice); Add(update, "@Seats", SqlDbType.Int, request.SeatLimit);
                 Add(update, "@Description", SqlDbType.NVarChar, request.Description.Trim(), 250); Add(update, "@Active", SqlDbType.Bit, request.IsActive); Add(update, "@Id", SqlDbType.Int, planId);
                 if (await update.ExecuteNonQueryAsync(cancellationToken) != 1) throw new InvalidOperationException("The selected plan no longer exists.");
+            }
+            await using (var updateSubscriptions = new SqlCommand("UPDATE dbo.Subscriptions SET SeatLimit=(SELECT SeatLimit FROM dbo.SubscriptionPlans WHERE PlanId=@Id),MonthlyFee=@Price WHERE PlanTier=(SELECT PlanTier FROM dbo.SubscriptionPlans WHERE PlanId=@Id);", context.Connection, (SqlTransaction)transaction))
+            {
+                Add(updateSubscriptions, "@Price", SqlDbType.Decimal, request.MonthlyPrice); Add(updateSubscriptions, "@Id", SqlDbType.Int, planId);
+                await updateSubscriptions.ExecuteNonQueryAsync(cancellationToken);
             }
             await AddAuditAsync(context.Connection, (SqlTransaction)transaction, context, "SaaS Subscriptions", "Plan updated", "Updated plan ID " + planId.ToString(CultureInfo.InvariantCulture) + ".", cancellationToken);
             await transaction.CommitAsync(cancellationToken);
@@ -330,18 +362,21 @@ FROM dbo.SubscriptionPlans p ORDER BY CASE p.PlanTier WHEN N'Starter' THEN 1 WHE
         try
         {
             if (request.PlanTier is not ("Starter" or "Growth" or "Enterprise")) throw new ArgumentException("Choose an active Starter, Growth, or Enterprise plan.");
-            if (request.BillingCycle is not ("Monthly" or "Annual")) throw new ArgumentException("Choose Monthly or Annual billing.");
             if (request.BillingStatus is not ("Active" or "Renewal due" or "Paused" or "Cancelled")) throw new ArgumentException("Choose Active, Renewal due, Paused, or Cancelled.");
-            if (request.SeatLimit < 1 || request.SeatLimit > 10000) throw new ArgumentException("Seat limit must be between 1 and 10,000.");
+            if (request.SeatLimit < -1 || request.SeatLimit > 10000) throw new ArgumentException("Seat limit must be -1 (unlimited) or between 1 and 10,000.");
             if (request.BranchId <= 0) throw new ArgumentException("Choose an existing branch.");
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
-            await using var transaction = await context.Connection.BeginTransactionAsync(cancellationToken);
-            await using (var branch = new SqlCommand("SELECT COUNT(1) FROM dbo.Branches WHERE BranchId=@BranchId;", context.Connection, (SqlTransaction)transaction))
+            await using var transaction = await context.Connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+            int primaryBranchId;
+            await using (var primaryBranch = new SqlCommand("SELECT TOP(1) BranchId FROM dbo.Branches ORDER BY CASE WHEN BranchCode IN(N'MAIN',N'BR-B01',N'BR-C01') THEN 0 ELSE 1 END,CASE WHEN Status=N'Active' THEN 0 ELSE 1 END,BranchId;", context.Connection, (SqlTransaction)transaction))
             {
-                Add(branch, "@BranchId", SqlDbType.Int, request.BranchId);
-                if (Convert.ToInt32(await branch.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) != 1) throw new InvalidOperationException("Choose an existing branch.");
+                var value = await primaryBranch.ExecuteScalarAsync(cancellationToken);
+                if (value == null || value == DBNull.Value) throw new InvalidOperationException("The tenant has no primary branch account.");
+                primaryBranchId = Convert.ToInt32(value, CultureInfo.InvariantCulture);
             }
+            if (request.BranchId != primaryBranchId) throw new InvalidOperationException("Company subscriptions must use the tenant's primary branch account.");
             decimal monthlyFee;
+            int seatLimit;
             await using (var plan = new SqlCommand("SELECT MonthlyPrice FROM dbo.SubscriptionPlans WHERE PlanTier=@Plan AND IsActive=1;", context.Connection, (SqlTransaction)transaction))
             {
                 Add(plan, "@Plan", SqlDbType.NVarChar, request.PlanTier, 40);
@@ -349,23 +384,95 @@ FROM dbo.SubscriptionPlans p ORDER BY CASE p.PlanTier WHEN N'Starter' THEN 1 WHE
                 if (price == null || price == DBNull.Value) throw new InvalidOperationException("The selected plan is not active.");
                 monthlyFee = Convert.ToDecimal(price, CultureInfo.InvariantCulture);
             }
+            await using (var planSeats = new SqlCommand("SELECT SeatLimit FROM dbo.SubscriptionPlans WHERE PlanTier=@Plan AND IsActive=1;", context.Connection, (SqlTransaction)transaction))
+            {
+                Add(planSeats, "@Plan", SqlDbType.NVarChar, request.PlanTier, 40);
+                var value = await planSeats.ExecuteScalarAsync(cancellationToken);
+                if (value == null || value == DBNull.Value) throw new InvalidOperationException("The selected plan is not active.");
+                seatLimit = Convert.ToInt32(value, CultureInfo.InvariantCulture);
+            }
             var insert = request.SubscriptionId == 0;
+            var billingCycle = BillingCycleForPlan(request.PlanTier);
+            var renewalDate = DateTime.Today.AddMonths(RenewalMonthsForPlan(request.PlanTier));
+            string? previousPlan = null;
+            if (!insert)
+            {
+                await using var previousSubscription = new SqlCommand("SELECT BranchId,PlanTier,RenewalDate FROM dbo.Subscriptions WHERE SubscriptionId=@Id;", context.Connection, (SqlTransaction)transaction);
+                Add(previousSubscription, "@Id", SqlDbType.Int, request.SubscriptionId);
+                DateTime previousRenewal;
+                await using (var reader = await previousSubscription.ExecuteReaderAsync(cancellationToken))
+                {
+                    if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("The subscription no longer exists.");
+                    if (Integer(reader, 0) != primaryBranchId) throw new InvalidOperationException("The selected subscription is not the company subscription record.");
+                    previousPlan = Text(reader, 1);
+                    previousRenewal = reader.GetDateTime(2);
+                }
+                if (string.Equals(previousPlan, request.PlanTier, StringComparison.OrdinalIgnoreCase)) renewalDate = request.RenewalDate.Date;
+                else renewalDate = (previousRenewal.Date > DateTime.Today ? previousRenewal.Date : DateTime.Today).AddMonths(RenewalMonthsForPlan(request.PlanTier));
+            }
+            await using (var companySubscription = new SqlCommand("SELECT COUNT(1) FROM dbo.Subscriptions WHERE @Id=0 OR SubscriptionId<>@Id;", context.Connection, (SqlTransaction)transaction))
+            {
+                Add(companySubscription, "@Id", SqlDbType.Int, request.SubscriptionId);
+                if (insert && Convert.ToInt32(await companySubscription.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > 0)
+                    throw new InvalidOperationException("This tenant already has a company subscription. Edit its existing record instead.");
+            }
+            if (request.BillingStatus is "Active" or "Renewal due")
+            {
+                await using var activeBranches = new SqlCommand("SELECT COUNT(1) FROM dbo.Branches WHERE Status=N'Active';", context.Connection, (SqlTransaction)transaction);
+                var activeBranchCount = Convert.ToInt32(await activeBranches.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+                if (activeBranchCount > 1 && !string.Equals(request.PlanTier, "Enterprise", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("An active multi-branch tenant must remain on Enterprise. Deactivate additional branches before changing to Starter or Growth.");
+            }
+            if ((request.BillingStatus is "Active" or "Renewal due") && seatLimit >= 0)
+            {
+                await using var activeUsers = new SqlCommand("SELECT COUNT(1) FROM dbo.Users WITH(UPDLOCK,HOLDLOCK) WHERE IsActive=1 AND Role IN(N'Admin',N'Manager',N'BranchManager',N'Branch Manager',N'Production',N'Front Desk',N'FrontDesk');", context.Connection, (SqlTransaction)transaction);
+                if (Convert.ToInt32(await activeUsers.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) > seatLimit)
+                    throw new InvalidOperationException("The company seat limit cannot be lower than its active user count.");
+            }
             var sql = insert
                 ? "INSERT dbo.Subscriptions(BranchId,PlanTier,MonthlyFee,BillingStatus,RenewalDate,BillingCycle,SeatLimit) VALUES(@BranchId,@Plan,@Fee,@Status,@Renewal,@Cycle,@Seats);"
                 : "UPDATE dbo.Subscriptions SET BranchId=@BranchId,PlanTier=@Plan,MonthlyFee=@Fee,BillingStatus=@Status,RenewalDate=@Renewal,BillingCycle=@Cycle,SeatLimit=@Seats WHERE SubscriptionId=@Id;";
             await using (var command = new SqlCommand(sql, context.Connection, (SqlTransaction)transaction))
             {
-                Add(command, "@BranchId", SqlDbType.Int, request.BranchId); Add(command, "@Plan", SqlDbType.NVarChar, request.PlanTier.Trim(), 40);
+                Add(command, "@BranchId", SqlDbType.Int, primaryBranchId); Add(command, "@Plan", SqlDbType.NVarChar, request.PlanTier.Trim(), 40);
                 Add(command, "@Fee", SqlDbType.Decimal, monthlyFee); Add(command, "@Status", SqlDbType.NVarChar, request.BillingStatus, 20);
-                Add(command, "@Renewal", SqlDbType.DateTime2, request.RenewalDate.Date); Add(command, "@Cycle", SqlDbType.NVarChar, request.BillingCycle, 20); Add(command, "@Seats", SqlDbType.Int, request.SeatLimit);
+                Add(command, "@Renewal", SqlDbType.DateTime2, renewalDate); Add(command, "@Cycle", SqlDbType.NVarChar, billingCycle, 20); Add(command, "@Seats", SqlDbType.Int, seatLimit);
                 if (!insert) Add(command, "@Id", SqlDbType.Int, request.SubscriptionId);
                 if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) throw new InvalidOperationException("The subscription no longer exists.");
             }
-            await AddAuditAsync(context.Connection, (SqlTransaction)transaction, context, "SaaS Subscriptions", insert ? "Subscription created" : "Subscription updated", "Branch " + request.BranchId.ToString(CultureInfo.InvariantCulture) + ": " + request.PlanTier.Trim() + ", " + request.BillingCycle + ", " + request.BillingStatus + ", monthly fee PHP " + monthlyFee.ToString("0.00", CultureInfo.InvariantCulture) + ", seat limit " + request.SeatLimit.ToString(CultureInfo.InvariantCulture) + ".", cancellationToken);
+            if (!insert)
+            {
+                await using var cancelDuplicates = new SqlCommand("UPDATE dbo.Subscriptions SET BillingStatus=N'Cancelled' WHERE SubscriptionId<>@Id AND BillingStatus<>N'Cancelled';", context.Connection, (SqlTransaction)transaction);
+                Add(cancelDuplicates, "@Id", SqlDbType.Int, request.SubscriptionId);
+                await cancelDuplicates.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await AddAuditAsync(context.Connection, (SqlTransaction)transaction, context, "SaaS Subscriptions", insert ? "Subscription created" : "Subscription updated", "Company " + context.CompanyId.ToString(CultureInfo.InvariantCulture) + ": " + request.PlanTier.Trim() + ", " + billingCycle + ", " + request.BillingStatus + ", monthly fee PHP " + monthlyFee.ToString("0.00", CultureInfo.InvariantCulture) + ", company seat limit " + seatLimit.ToString(CultureInfo.InvariantCulture) + ".", cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return Ok(new { message = "Subscription saved." });
         }
         catch (Exception exception) { return ServiceError(exception, "Subscription save failed"); }
+    }
+
+    private static string BillingCycleForPlan(string planTier)
+    {
+        return planTier switch
+        {
+            "Starter" => "1 Month",
+            "Growth" => "6 Months",
+            "Enterprise" => "1 Year",
+            _ => throw new ArgumentException("Choose an active Starter, Growth, or Enterprise plan.", nameof(planTier))
+        };
+    }
+
+    private static int RenewalMonthsForPlan(string planTier)
+    {
+        return planTier switch
+        {
+            "Starter" => 1,
+            "Growth" => 6,
+            "Enterprise" => 12,
+            _ => throw new ArgumentException("Choose an active Starter, Growth, or Enterprise plan.", nameof(planTier))
+        };
     }
 
     [HttpPost("subscriptions/{subscriptionId:int}/renew")]
@@ -375,7 +482,7 @@ FROM dbo.SubscriptionPlans p ORDER BY CASE p.PlanTier WHEN N'Starter' THEN 1 WHE
         {
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
             await using var transaction = await context.Connection.BeginTransactionAsync(cancellationToken);
-            await using (var renew = new SqlCommand(@"UPDATE dbo.Subscriptions SET RenewalDate=DATEADD(month,CASE WHEN BillingCycle=N'Annual' THEN 12 ELSE 1 END,CASE WHEN RenewalDate<CONVERT(date,GETDATE()) THEN CONVERT(date,GETDATE()) ELSE RenewalDate END),BillingStatus=N'Active' WHERE SubscriptionId=@Id AND BillingStatus<>N'Cancelled';", context.Connection, (SqlTransaction)transaction))
+            await using (var renew = new SqlCommand(@"UPDATE s SET RenewalDate=DATEADD(month,CASE s.PlanTier WHEN N'Starter' THEN 1 WHEN N'Growth' THEN 6 WHEN N'Enterprise' THEN 12 ELSE 1 END,CASE WHEN s.RenewalDate<CONVERT(date,GETDATE()) THEN CONVERT(date,GETDATE()) ELSE s.RenewalDate END),BillingCycle=CASE s.PlanTier WHEN N'Starter' THEN N'1 Month' WHEN N'Growth' THEN N'6 Months' WHEN N'Enterprise' THEN N'1 Year' ELSE s.BillingCycle END,SeatLimit=p.SeatLimit,BillingStatus=N'Active' FROM dbo.Subscriptions s LEFT JOIN dbo.SubscriptionPlans p ON p.PlanTier=s.PlanTier WHERE s.SubscriptionId=@Id AND s.BillingStatus<>N'Cancelled';", context.Connection, (SqlTransaction)transaction))
             {
                 Add(renew, "@Id", SqlDbType.Int, subscriptionId);
                 if (await renew.ExecuteNonQueryAsync(cancellationToken) != 1) throw new InvalidOperationException("The subscription cannot be renewed because it is missing or cancelled.");

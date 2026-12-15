@@ -324,6 +324,17 @@ namespace PrintCraftCrm.UI
             return string.IsNullOrWhiteSpace(name) ? "Operator" : name;
         }
 
+        public static void ProtectOperatorBadge(Form owner, Label badge)
+        {
+            if (badge == null) throw new ArgumentNullException("badge");
+            badge.Tag = "FrontDeskOperatorBadge";
+            badge.UseCompatibleTextRendering = false;
+            badge.ForeColor = Color.White;
+            badge.ForeColorChanged += delegate { if (badge.ForeColor != Color.White) badge.ForeColor = Color.White; };
+            badge.Paint += delegate { if (badge.ForeColor != Color.White) badge.ForeColor = Color.White; };
+            if (owner != null) owner.Activated += delegate { if (!badge.IsDisposed) badge.ForeColor = Color.White; };
+        }
+
         public static void ApplyModalShell(Form dialog, string title, string subtitle)
         {
             if (dialog == null) throw new ArgumentNullException("dialog");
