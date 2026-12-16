@@ -10,9 +10,12 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml.Linq;
+using PrintCraftCrm.Data;
+using PrintCraftCrm.Services;
 using PrintCraftCrm.UI;
 namespace PrintCraftCrm.Forms.FrontDesk
 {
@@ -517,7 +520,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             var fieldPanels = new Panel[inputs.Length];
             for (var index = 0; index < inputs.Length; index++) fieldPanels[index] = inputs[index].Parent as Panel;
             var title = editing ? "Prepare quote / edit inquiry" : "New customer inquiry";
-            using (var dialog = new Form { Text = title, ClientSize = new Size(740, 520), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = Font, BackColor = Color.White, AutoScroll = true, AutoScaleMode = AutoScaleMode.Dpi })
+            using (var dialog = new Form { Text = title, ClientSize = new Size(740, 570), FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, Font = Font, BackColor = Color.White, AutoScroll = true, AutoScaleMode = AutoScaleMode.Dpi })
             {
                 dialog.Controls.Add(new Label { Text = title, AutoSize = true, Location = new Point(28, 22), ForeColor = Blue, Font = new Font("Segoe UI", 20F, FontStyle.Bold), BackColor = Color.Transparent });
                 dialog.Controls.Add(new Label { Text = "Complete the details and save to keep customer operations up to date.", AutoSize = true, Location = new Point(28, 56), ForeColor = Color.FromArgb(71, 85, 105), Font = new Font("Segoe UI", 9F), BackColor = Color.Transparent });
@@ -556,7 +559,13 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     dialog.Controls.Add(cancelButton);
                     dialog.Controls.Add(saveButton);
                     dialog.Controls.Add(convertButton);
+                    var followUp = ActionButton("Send Quote / Follow-up Email", false);
+                    followUp.Size = new Size(206, 36);
+                    followUp.Location = new Point(28, 500);
+                    followUp.Click += async delegate { await SendInquiryFollowUpAsync(dialog); };
+                    dialog.Controls.Add(followUp);
                 }
+
                 else
                 {
                     cancelButton = ActionButton("Cancel", false);
@@ -588,6 +597,33 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     }
                 }
             }
+        }
+
+        private async Task SendInquiryFollowUpAsync(IWin32Window owner)
+        {
+            if (selectedEnquiry == null) return;
+            var clientId = Int(selectedEnquiry, "ClientId");
+            var clientName = RowText(selectedEnquiry, "DisplayName");
+            var reference = RowText(selectedEnquiry, "EnquiryCode");
+            var repository = new FrontDeskRepository();
+            var recipient = repository.GetClientEmail(clientId);
+            if (string.IsNullOrWhiteSpace(recipient))
+            {
+                MessageBox.Show(owner, "The selected client has no email address. Add one to the client profile before sending a follow-up.", "Email unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var amount = enquiryCost.Value.ToString("N2", CultureInfo.CurrentCulture);
+            var details = "We are following up on your " + RowText(selectedEnquiry, "ProductCategory") + " inquiry. Quote estimate: PHP " + amount + ". Details: " + RowText(selectedEnquiry, "Specifications") + ". Current status: " + Convert.ToString(enquiryStatus.SelectedItem, CultureInfo.CurrentCulture) + ".";
+            var subject = "Quote follow-up - " + reference;
+            if (MessageBox.Show(owner, "Send this quote follow-up to " + recipient + "?", "Confirm customer email", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            try
+            {
+                var result = await new EmailNotificationService(repository).SendFollowUpEmailAsync(clientId, clientName, repository.GetBranchNameForStaff(GetUserInt("StaffUserId")), reference, recipient, subject, details, GetUserValue("Username"));
+                var resultText = result.Delivered ? "Sent via Gmail" : "Offline Queued";
+                if (!result.Delivered && !string.IsNullOrWhiteSpace(result.Diagnostic)) resultText += Environment.NewLine + result.Diagnostic;
+                MessageBox.Show(owner, resultText, "Customer follow-up", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception exception) { ShowApiError(owner, "The quote follow-up could not be sent or logged.", exception); }
         }
 
         private void SaveEditorChanges(IWin32Window owner, bool editing)

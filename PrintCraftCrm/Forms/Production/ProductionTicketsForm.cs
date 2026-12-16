@@ -254,6 +254,7 @@ namespace PrintCraftCrm.Forms.Production
             try
             {
                 ApiPut<object>("api/production/tickets/" + ticket.PrintOrderId, new UpdateProductionTicketRequest { StaffUserId = StaffUserId, EquipmentName = Convert.ToString(equipmentChoice.SelectedItem) == "Unassigned" ? string.Empty : Convert.ToString(equipmentChoice.SelectedItem), ProductionStatus = selectedStatus, ArtworkFilePath = artwork.Text, ProductionNotes = notes.Text });
+                PrintCraftCrm.Forms.BranchManager.BranchManagerPageForm.NotifyPerformanceDataChanged();
                 editorDirty = false;
                 LoadData();
                 if (selectedStatus == "Ready for Pickup" && !wasReady) SendPickupNotice(ticket);

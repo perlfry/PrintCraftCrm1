@@ -336,7 +336,7 @@ UPDATE dbo.PaymentTransactions SET AmountPaid=@Paid,ChangeAmount=0,BalanceRemain
             }
             if (canUseActions && invoice.RewardId.HasValue && !invoice.LoyaltyRewardRedeemed)
             {
-                var required = await ScalarInt(connection, transaction, "SELECT RequiredPoints FROM dbo.LoyaltyTiers WITH (UPDLOCK,HOLDLOCK) WHERE LoyaltyTierId=@RewardId AND IsActive=1 AND StartDate<=GETDATE() AND (ExpiryDate IS NULL OR GETDATE()<=ExpiryDate)", cancellationToken, P("@RewardId", invoice.RewardId.Value));
+                var required = await ScalarInt(connection, transaction, "SELECT RequiredPoints FROM dbo.LoyaltyTiers WITH (UPDLOCK,HOLDLOCK) WHERE LoyaltyTierId=@RewardId AND IsActive=1 AND (StartDate IS NULL OR StartDate<=GETDATE()) AND (ExpiryDate IS NULL OR GETDATE()<=ExpiryDate)", cancellationToken, P("@RewardId", invoice.RewardId.Value));
                 await using var redeem = new SqlCommand("UPDATE dbo.Clients SET LoyaltyPoints=LoyaltyPoints-@Points WHERE ClientId=@ClientId AND LoyaltyPoints>=@Points", connection, transaction);
                 redeem.Parameters.Add("@Points", SqlDbType.Int).Value = required;
                 redeem.Parameters.Add("@ClientId", SqlDbType.Int).Value = invoice.ClientId;
@@ -472,8 +472,8 @@ p.PromoId,p.PromoCode,
 CAST(CASE WHEN @PromoCode=N'' THEN 1 WHEN p.PromoId IS NOT NULL AND p.IsActive=1 AND GETDATE()>=COALESCE(p.StartDate,p.CreatedAt) AND (p.ExpiryDate IS NULL OR GETDATE()<DATEADD(day,1,CONVERT(date,p.ExpiryDate))) AND (p.UsageLimit IS NULL OR p.UsedCount<p.UsageLimit) AND @Subtotal>=COALESCE(NULLIF(p.MinimumSpend,0),p.MinOrderAmount,0) AND (p.EligibleBranchId IS NULL OR p.EligibleBranchId=@BranchId) THEN 1 ELSE 0 END AS BIT) AS PromoEligible,
 CAST(CASE WHEN p.PromoId IS NOT NULL AND p.IsActive=1 AND GETDATE()>=COALESCE(p.StartDate,p.CreatedAt) AND (p.ExpiryDate IS NULL OR GETDATE()<DATEADD(day,1,CONVERT(date,p.ExpiryDate))) AND (p.UsageLimit IS NULL OR p.UsedCount<p.UsageLimit) AND @Subtotal>=COALESCE(NULLIF(p.MinimumSpend,0),p.MinOrderAmount,0) AND (p.EligibleBranchId IS NULL OR p.EligibleBranchId=@BranchId) THEN CASE WHEN p.DiscountType IN(N'Fixed',N'Fixed PHP') THEN p.DiscountValue ELSE @Subtotal*COALESCE(NULLIF(p.DiscountValue,0),p.DiscountPercent)/100.0 END ELSE 0 END AS DECIMAL(18,2)) AS PromoDiscount,
 r.LoyaltyTierId,r.TierCode,r.RequiredPoints,
- CAST(CASE WHEN @RewardId=0 THEN 1 WHEN r.LoyaltyTierId IS NOT NULL AND r.IsActive=1 AND r.StartDate<=GETDATE() AND (r.ExpiryDate IS NULL OR GETDATE()<=r.ExpiryDate) AND r.RequiredPoints<=c.LoyaltyPoints AND r.MinimumOrder<=@Subtotal THEN 1 ELSE 0 END AS BIT) AS RewardEligible,
-  CAST(CASE WHEN r.LoyaltyTierId IS NOT NULL AND r.IsActive=1 AND r.StartDate<=GETDATE() AND (r.ExpiryDate IS NULL OR GETDATE()<=r.ExpiryDate) AND r.RequiredPoints<=c.LoyaltyPoints AND r.MinimumOrder<=@Subtotal THEN @Subtotal*r.DiscountPercent/100.0 ELSE 0 END AS DECIMAL(18,2)) AS RewardDiscount,
+ CAST(CASE WHEN @RewardId=0 THEN 1 WHEN r.LoyaltyTierId IS NOT NULL AND r.IsActive=1 AND (r.StartDate IS NULL OR r.StartDate<=GETDATE()) AND (r.ExpiryDate IS NULL OR GETDATE()<=r.ExpiryDate) AND r.RequiredPoints<=c.LoyaltyPoints AND COALESCE(r.MinimumOrder,0)<=@Subtotal THEN 1 ELSE 0 END AS BIT) AS RewardEligible,
+   CAST(CASE WHEN r.LoyaltyTierId IS NOT NULL AND r.IsActive=1 AND (r.StartDate IS NULL OR r.StartDate<=GETDATE()) AND (r.ExpiryDate IS NULL OR GETDATE()<=r.ExpiryDate) AND r.RequiredPoints<=c.LoyaltyPoints AND COALESCE(r.MinimumOrder,0)<=@Subtotal THEN @Subtotal*r.DiscountPercent/100.0 ELSE 0 END AS DECIMAL(18,2)) AS RewardDiscount,
  COALESCE(p.RetentionReason,N''),COALESCE(r.RetentionReason,N'')
 FROM dbo.Clients c
 OUTER APPLY(SELECT TOP(1) ct.TierId,ct.TierName,ct.DiscountRate,ct.PointsMultiplier,ct.EligibleServices FROM dbo.ClientTiers ct WHERE ct.TierId=c.TierId AND ct.IsActive=1) assigned
@@ -510,10 +510,10 @@ WHERE c.ClientId=@ClientId";
 
     private static async Task<List<RewardOption>> ReadRewards(SqlConnection connection, int clientId, decimal subtotal, CancellationToken cancellationToken)
     {
-        const string sql = @"SELECT r.LoyaltyTierId,r.TierCode,r.RequiredPoints,r.DiscountPercent,r.MinimumOrder,
-CONCAT(r.TierCode,N' · ',r.RequiredPoints,N' points · ',CONVERT(NVARCHAR(20),r.DiscountPercent),N'%') AS RewardLabel
+        const string sql = @"SELECT r.LoyaltyTierId,r.TierCode,r.RequiredPoints,r.DiscountPercent,COALESCE(r.MinimumOrder,0),
+CONCAT(r.RequiredPoints,N' pts · ',CONVERT(NVARCHAR(20),r.DiscountPercent),N'%',CASE WHEN r.TierCode LIKE N'%VIP%' THEN N' Loyalty VIP Discount' ELSE N' Loyalty Discount' END) AS RewardLabel
 FROM dbo.LoyaltyTiers r INNER JOIN dbo.Clients c ON c.ClientId=@ClientId
- WHERE r.IsActive=1 AND r.StartDate<=GETDATE() AND (r.ExpiryDate IS NULL OR GETDATE()<=r.ExpiryDate) AND r.RequiredPoints<=c.LoyaltyPoints AND r.MinimumOrder<=@Subtotal ORDER BY r.RequiredPoints,r.LoyaltyTierId";
+ WHERE r.IsActive=1 AND (r.StartDate IS NULL OR r.StartDate<=GETDATE()) AND (r.ExpiryDate IS NULL OR GETDATE()<=r.ExpiryDate) AND r.RequiredPoints<=c.LoyaltyPoints AND COALESCE(r.MinimumOrder,0)<=@Subtotal ORDER BY r.RequiredPoints,r.LoyaltyTierId";
         var result = new List<RewardOption> { new() { LoyaltyTierId = 0, TierCode = "No reward", RewardLabel = "No reward" } };
         await using var command = new SqlCommand(sql, connection);
         command.Parameters.Add("@ClientId", SqlDbType.Int).Value = clientId;

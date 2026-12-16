@@ -149,7 +149,8 @@ ORDER BY b.MaterialId,CASE WHEN b.ExpiryDate IS NULL THEN 1 ELSE 0 END,b.ExpiryD
             }
             int materialId;
             const string sql = @"INSERT dbo.Materials(MaterialCode,MaterialName,Category,UnitOfMeasure,UnitCost,QuantityOnHand,ReorderLevel,IsActive,LastUpdatedAt,BranchId,CurrentStock,Unit,SupplierId,IsArchived)
-OUTPUT INSERTED.MaterialId VALUES(@Code,@Name,@Category,@Unit,@Cost,0,@Reorder,1,SYSUTCDATETIME(),@BranchId,0,@Unit,@SupplierId,0);";
+VALUES(@Code,@Name,@Category,@Unit,@Cost,0,@Reorder,1,SYSUTCDATETIME(),@BranchId,0,@Unit,@SupplierId,0);
+SELECT CONVERT(int,SCOPE_IDENTITY());";
             await using (var command = new SqlCommand(sql, manager.Connection, transaction))
             {
                 Add(command, "@Code", SqlDbType.NVarChar, request.MaterialCode.Trim(), 50); Add(command, "@Name", SqlDbType.NVarChar, request.MaterialName.Trim(), 120); Add(command, "@Category", SqlDbType.NVarChar, request.Category.Trim(), 80); Add(command, "@Unit", SqlDbType.NVarChar, request.Unit.Trim(), 30); Add(command, "@Cost", SqlDbType.Decimal, request.UnitCost); Add(command, "@Reorder", SqlDbType.Decimal, request.ReorderLevel); Add(command, "@BranchId", SqlDbType.Int, manager.BranchId); Add(command, "@SupplierId", SqlDbType.Int, request.SupplierId); materialId = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));

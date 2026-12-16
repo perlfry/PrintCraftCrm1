@@ -6,6 +6,8 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using PrintCraftCrm.Data;
+using PrintCraftCrm.Services;
 
 namespace PrintCraftCrm.Forms.Production
 {
@@ -114,7 +116,7 @@ namespace PrintCraftCrm.Forms.Production
                 var subject = new TextBox { Dock = DockStyle.Fill, MaxLength = 150, Font = new Font("Segoe UI", 9F), BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(0, 0, 0, 4) }; SetPlaceholder(subject, "Enter email subject..."); content.Controls.Add(subject, 0, 7);
                 content.Controls.Add(FieldLabel("EMAIL MESSAGE"), 0, 8);
                 var message = new TextBox { Dock = DockStyle.Fill, Multiline = true, MaxLength = 4000, ScrollBars = ScrollBars.Vertical, Font = new Font("Segoe UI", 9F), BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(0, 0, 0, 4) }; SetPlaceholder(message, "Type your message to the customer..."); content.Controls.Add(message, 0, 9);
-                var recordLog = new CheckBox { Text = "Record in Customer Email Log & Audit Trail", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(51, 65, 85), Font = new Font("Segoe UI", 8.5F), UseMnemonic = false, Margin = new Padding(0, 6, 0, 0) }; content.Controls.Add(recordLog, 0, 10);
+                var recordLog = new CheckBox { Text = "Record in Customer Email Log & Audit Trail", Checked = true, Enabled = false, AutoSize = true, Anchor = AnchorStyles.Left, ForeColor = Color.FromArgb(51, 65, 85), Font = new Font("Segoe UI", 8.5F), UseMnemonic = false, Margin = new Padding(0, 6, 0, 0) }; content.Controls.Add(recordLog, 0, 10);
                 var templates = new[] { new[] { "Order Ready for Pickup", "Your print order is ready for pickup", "Hello {client}, your print order {ticket} is ready for pickup. Please contact our team to arrange collection." }, new[] { "Printing in Progress", "Your print order is in progress", "Hello {client}, your print order {ticket} is now in production. We will email you when it is ready." }, new[] { "Artwork Issue — Action Needed", "Action needed: artwork issue", "Hello {client}, we need an updated artwork file for print order {ticket}. Please contact our team so production can continue." } };
                 for (var index = 0; index < templates.Length; index++)
                 {
@@ -129,14 +131,20 @@ namespace PrintCraftCrm.Forms.Production
                 var footer = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, BackColor = Color.FromArgb(248, 250, 252), Margin = Padding.Empty, Padding = new Padding(0, 10, 0, 0) };
                 var cancel = ActionButton("Cancel", false); cancel.Size = new Size(96, 38); cancel.Margin = new Padding(0, 0, 0, 0); cancel.DialogResult = DialogResult.Cancel;
                 var send = ActionButton("Send Email", true); send.Size = new Size(128, 38); send.Margin = new Padding(0, 0, 10, 0);
-                send.Click += delegate
+                send.Click += async delegate
                 {
                     if (ticket.SelectedValue == null || string.IsNullOrWhiteSpace(recipient.Text) || !Regex.IsMatch(recipient.Text.Trim(), @"^[^@\s]+@[^@\s]+\.[^@\s]+$", RegexOptions.CultureInvariant) || string.IsNullOrWhiteSpace(subject.Text) || string.IsNullOrWhiteSpace(message.Text)) { MessageBox.Show(dialog, "Select a ticket and provide a valid recipient email, subject, and message.", "Validation", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
                     var ticketId = Convert.ToInt32(ticket.SelectedValue); if (MessageBox.Show(dialog, "Send this email to " + recipient.Text.Trim() + " and save its delivery status?", "Confirm customer email", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                     try
                     {
-                        var result = ApiPost<NotificationSendResponse>("api/production/notifications", new SendProductionNotificationRequest { StaffUserId = StaffUserId, PrintOrderId = ticketId, RecipientEmail = recipient.Text.Trim(), Subject = subject.Text.Trim(), Message = message.Text.Trim(), RecordInLog = recordLog.Checked });
-                        MessageBox.Show(dialog, result != null && result.Delivered ? "The customer email was sent successfully." : "SMTP delivery is unavailable. The email was recorded as Logged (Offline/Demo).", result != null && result.Delivered ? "Email sent" : "Email logged", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        var selectedTicket = tickets.FirstOrDefault(item => item.PrintOrderId == ticketId);
+                        if (selectedTicket == null) throw new InvalidOperationException("The selected production ticket is no longer available.");
+                        var repository = new FrontDeskRepository();
+                        var details = message.Text.Trim();
+                        var result = await new EmailNotificationService(repository).SendFollowUpEmailAsync(selectedTicket.ClientId, selectedTicket.ClientName, repository.GetBranchNameForStaff(StaffUserId), selectedTicket.TicketNumber, recipient.Text.Trim(), subject.Text.Trim(), details, Username);
+                        var resultText = result.Delivered ? "Sent via Gmail" : "Offline Queued";
+                        if (!result.Delivered && !string.IsNullOrWhiteSpace(result.Diagnostic)) resultText += Environment.NewLine + result.Diagnostic;
+                        MessageBox.Show(dialog, resultText, "Customer email", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         dialog.DialogResult = DialogResult.OK; dialog.Close();
                     }
                     catch (Exception exception) { ShowError(dialog, "The customer email could not be processed.", exception); }

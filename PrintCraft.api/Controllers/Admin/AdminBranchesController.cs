@@ -103,7 +103,7 @@ public sealed class AdminBranchesController : AdminControllerBase
                 if (previous != null && previous != DBNull.Value) previousManagerId = Convert.ToInt32(previous, CultureInfo.InvariantCulture);
             }
 
-            const string insert = "INSERT dbo.Branches(BranchCode,BranchName,Address,City,ManagerName,ContactNumber,OperatingHours,Status) OUTPUT INSERTED.BranchId VALUES(@Code,@Name,@Address,@City,@Manager,@Contact,@Hours,@Status)";
+            const string insert = "INSERT dbo.Branches(BranchCode,BranchName,Address,City,ManagerName,ContactNumber,OperatingHours,Status) VALUES(@Code,@Name,@Address,@City,@Manager,@Contact,@Hours,@Status); SELECT CONVERT(int,SCOPE_IDENTITY());";
             const string update = "UPDATE dbo.Branches SET BranchCode=@Code,BranchName=@Name,Address=@Address,City=@City,ManagerName=@Manager,ContactNumber=@Contact,OperatingHours=@Hours,Status=@Status WHERE BranchId=@Id; SELECT CASE WHEN @@ROWCOUNT=1 THEN @Id ELSE NULL END";
             await using var branchCommand = new SqlCommand(request.Id == 0 ? insert : update, actor.Connection, transaction);
             branchCommand.Parameters.AddWithValue("@Code", branchCode);
@@ -193,8 +193,8 @@ FROM dbo.Materials WHERE BranchId=@BranchId AND IsActive=1 AND ISNULL(IsArchived
             int materialId;
             const string insertMaterialSql = @"INSERT dbo.Materials
 (MaterialCode,MaterialName,Category,UnitOfMeasure,UnitCost,QuantityOnHand,ReorderLevel,IsActive,LastUpdatedAt,BranchId,CurrentStock,Unit,SupplierId)
-OUTPUT INSERTED.MaterialId
-VALUES(@Code,@Name,@Category,@UnitOfMeasure,@UnitCost,0,@ReorderLevel,1,SYSUTCDATETIME(),@BranchId,0,@Unit,@SupplierId);";
+VALUES(@Code,@Name,@Category,@UnitOfMeasure,@UnitCost,0,@ReorderLevel,1,SYSUTCDATETIME(),@BranchId,0,@Unit,@SupplierId);
+SELECT CONVERT(int,SCOPE_IDENTITY());";
             await using (var insertMaterial = new SqlCommand(insertMaterialSql, connection, transaction))
             {
                 insertMaterial.Parameters.AddWithValue("@Code", materialCode);

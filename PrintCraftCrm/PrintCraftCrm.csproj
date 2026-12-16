@@ -47,6 +47,9 @@
     <Reference Include="System.Xml" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="Data\CloudSyncService.cs" />
     <Compile Include="Data\FrontDeskRepository.cs" />
     <Compile Include="Data\SubscriptionFeatureGate.cs" />
@@ -168,6 +171,9 @@
       <DependentUpon>Resources.resx</DependentUpon>
     </Compile>
     <None Include="appsettings.json" />
+    <None Include="..\PrintCraft.api\appsettings.Development.json" Link="appsettings.Development.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Include="Directory.Build.targets" />
     <None Include="Properties\Settings.settings">
       <Generator>SettingsSingleFileGenerator</Generator>

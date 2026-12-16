@@ -10,7 +10,12 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Net;
+using System.Net.Http;
+using System.Web.Script.Serialization;
+using PrintCraftCrm.Services;
 
 namespace PrintCraftCrm.Data
 {
@@ -21,16 +26,18 @@ namespace PrintCraftCrm.Data
         public bool IsReachable { get; set; }
         public string Health { get; set; }
         public int? LatencyMs { get; set; }
+        public long? LocalRows { get; set; }
+        public long? CloudRows { get; set; }
         public DateTime? LastChecked { get; set; }
         public string Diagnostic { get; set; }
     }
 
     public sealed class CloudSyncService
     {
-        private const string MasterServer = "db82243.public.databaseasp.net,1433";
-        private const string MasterLogin = "db82243";
-        private const string TenantServer = "db83537.public.databaseasp.net,1433";
-        private const string TenantLogin = "db83537";
+        private const string MasterServer = "";
+        private const string MasterLogin = "";
+        private const string TenantServer = "";
+        private const string TenantLogin = "";
         private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("PrintCraft CRM cloud backup settings v1");
         private static readonly TableSpec[] MasterTables =
         {
@@ -70,41 +77,119 @@ namespace PrintCraftCrm.Data
             new TableSpec("PlatformPolicies", "PolicyId"),
             new TableSpec("AuditLogs", "LogId")
         };
-        private static System.Threading.Timer periodicTimer;
-        private int syncInProgress;
-
         public bool ConfigureIfNeeded(IWin32Window owner)
         {
-            if (!File.Exists(AppSettingsPath)) return false;
-            try
-            {
-                LoadSettings();
-                return true;
-            }
-            catch (Exception exception)
-            {
-                MessageBox.Show("Cloud backup settings could not be loaded from " + AppSettingsPath + ". Local CRM will continue without cloud backup.\r\n\r\n" + exception.Message, "Cloud backup configuration", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return false;
-            }
+            return false;
         }
 
         public List<CloudTargetProbe> ProbeCloudTargets()
         {
-            var settings = LoadSettings();
-            if (settings == null)
-            {
-                return new List<CloudTargetProbe>
-                {
-                    new CloudTargetProbe { Target = "Cloud master backup", Health = "Not configured", Diagnostic = "Cloud backup settings are missing." },
-                    new CloudTargetProbe { Target = "Cloud tenant backup", Health = "Not configured", Diagnostic = "Cloud backup settings are missing." }
-                };
-            }
+            throw new InvalidOperationException("Cloud probes must be requested through the authenticated local API.");
+        }
 
-            return new List<CloudTargetProbe>
+        public List<CloudTargetProbe> ProbeCloudTargets(int companyId, int staffUserId)
+        {
+            var response = SendApiRequest("api/superadmin/health/cloud-sync", "GET", companyId, staffUserId, 6000);
+            return ParseCloudTargetProbes(response);
+        }
+
+        public async Task<List<CloudTargetProbe>> ProbeCloudTargetsAsync(int companyId, int staffUserId, CancellationToken cancellationToken)
+        {
+            using (var client = new HttpClient { Timeout = TimeSpan.FromSeconds(6) })
             {
-                ProbeCloudTarget("Cloud master backup", settings.MasterConnectionString),
-                ProbeCloudTarget("Cloud tenant backup", settings.TenantConnectionString)
-            };
+                client.DefaultRequestHeaders.Add("X-Company-Id", companyId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                client.DefaultRequestHeaders.Add("X-Staff-User-Id", staffUserId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                using (var response = await client.GetAsync(new Uri(LocalApiHost.GetApiBaseUri(), "api/superadmin/health/cloud-sync"), cancellationToken).ConfigureAwait(false))
+                {
+                    var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    if (!response.IsSuccessStatusCode)
+                        throw new HttpRequestException("Cloud health API returned HTTP " + (int)response.StatusCode + ". " + content);
+                    return ParseCloudTargetProbes(content);
+                }
+            }
+        }
+
+        private static List<CloudTargetProbe> ParseCloudTargetProbes(string response)
+        {
+            var rows = new JavaScriptSerializer().Deserialize<List<Dictionary<string, object>>>(response);
+            if (rows == null) throw new InvalidOperationException("The cloud health API returned an invalid response.");
+            var probes = new List<CloudTargetProbe>();
+            foreach (var item in rows)
+            {
+                var health = ReadJsonValue(item, "health");
+                probes.Add(new CloudTargetProbe
+                {
+                    Target = ReadJsonValue(item, "pair"),
+                    IsConfigured = !string.Equals(health, "Not configured", StringComparison.OrdinalIgnoreCase),
+                    IsReachable = string.Equals(health, "Connected", StringComparison.OrdinalIgnoreCase),
+                    Health = health,
+                    LastChecked = DateTime.UtcNow,
+                    LocalRows = ReadJsonLong(item, "localRows"),
+                    CloudRows = ReadJsonLong(item, "cloudRows"),
+                    Diagnostic = ReadJsonValue(item, "diagnostic")
+                });
+            }
+            return probes;
+        }
+
+        private static string SendApiRequest(string relativePath, string method, int companyId, int staffUserId, int timeoutMilliseconds = 30000)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(new Uri(LocalApiHost.GetApiBaseUri(), relativePath));
+            request.Method = method;
+            request.Timeout = timeoutMilliseconds;
+            request.ReadWriteTimeout = timeoutMilliseconds;
+            request.Headers["X-Company-Id"] = companyId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            request.Headers["X-Staff-User-Id"] = staffUserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)) request.ContentLength = 0;
+            try
+            {
+                using (var response = (HttpWebResponse)request.GetResponse())
+                using (var reader = new StreamReader(response.GetResponseStream()))
+                    return reader.ReadToEnd();
+            }
+            catch (WebException exception)
+            {
+                var response = exception.Response as HttpWebResponse;
+                if (response == null) throw new InvalidOperationException("The local cloud synchronization API is unavailable.", exception);
+                using (response)
+                using (var reader = new StreamReader(response.GetResponseStream()))
+                    throw new InvalidOperationException("Cloud synchronization API returned HTTP " + (int)response.StatusCode + ": " + reader.ReadToEnd(), exception);
+            }
+        }
+
+        private static string ReadJsonText(string json, string key)
+        {
+            var match = Regex.Match(json, "\\\"" + Regex.Escape(key) + "\\\"\\s*:\\s*\\\"((?:\\\\.|[^\\\"\\\\])*)\\\"", RegexOptions.CultureInvariant);
+            return match.Success ? match.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\").Replace("\\n", "\n").Replace("\\r", "\r") : string.Empty;
+        }
+
+        private static long? ReadJsonLong(string json, string key)
+        {
+            var match = Regex.Match(json, "\\\"" + Regex.Escape(key) + "\\\"\\s*:\\s*(-?\\d+)", RegexOptions.CultureInvariant);
+            long value;
+            return match.Success && long.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value) ? (long?)value : null;
+        }
+
+        private static string ReadJsonValue(IDictionary<string, object> values, string key)
+        {
+            object value;
+            return values.TryGetValue(key, out value) ? Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) : string.Empty;
+        }
+
+        private static long? ReadJsonLong(IDictionary<string, object> values, string key)
+        {
+            object value;
+            if (!values.TryGetValue(key, out value) || value == null) return null;
+            long number;
+            return long.TryParse(Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out number) ? (long?)number : null;
+        }
+
+        private static int ReadRowsProcessed(string response)
+        {
+            var rows = ReadJsonLong(response, "rowsProcessed");
+            if (!rows.HasValue)
+                throw new InvalidOperationException("The local API returned an invalid synchronization result.");
+            return checked((int)rows.Value);
         }
 
         private static CloudTargetProbe ProbeCloudTarget(string target, string connectionString)
@@ -143,56 +228,22 @@ namespace PrintCraftCrm.Data
 
         public int SyncFromLocal(string performedBy)
         {
-            var settings = LoadSettings();
-            if (settings == null)
-                throw new InvalidOperationException("Cloud backup is not configured. Add CloudBackup connection strings to PrintCraftCrm/appsettings.json.");
+            throw new InvalidOperationException("Cloud synchronization must be requested through the authenticated local API.");
+        }
 
-            var rows = 0;
-            Exception masterError = null;
-            try
-            {
-                rows += SyncDatabase(FrontDeskRepository.MasterConnectionString(), settings.MasterConnectionString, MasterTables, MasterSchema);
-            }
-            catch (Exception exception)
-            {
-                masterError = exception;
-            }
+        public int SyncFromLocal(string performedBy, int companyId, int staffUserId)
+        {
+            return ReadRowsProcessed(SendApiRequest("api/superadmin/health/sync", "POST", companyId, staffUserId));
+        }
 
-            try
-            {
-                rows += SyncDatabase(DbConnectionFactory.CreateConnectionForTenant("tenantA_local").ConnectionString, settings.TenantConnectionString, TenantTables, TenantSchema);
-            }
-            catch (Exception tenantError)
-            {
-                if (masterError != null) throw new AggregateException("Both cloud backup targets failed.", masterError, tenantError);
-                throw;
-            }
-
-            if (masterError != null)
-                throw new InvalidOperationException("The tenant database backup succeeded, but the master database backup failed.", masterError);
-            new FrontDeskRepository().LogCloudSyncCompleted(string.IsNullOrWhiteSpace(performedBy) ? "system" : performedBy, rows);
-            return rows;
+        public int PullFromCloud(int companyId, int staffUserId)
+        {
+            return ReadRowsProcessed(SendApiRequest("api/superadmin/health/sync/pull", "POST", companyId, staffUserId));
         }
 
         public void StartPeriodicBackup()
         {
-            periodicTimer = new System.Threading.Timer(delegate
-            {
-                if (Interlocked.Exchange(ref syncInProgress, 1) != 0) return;
-                try
-                {
-                    SyncFromLocal();
-                    ClearErrorLog();
-                }
-                catch (Exception exception)
-                {
-                    WriteErrorLog(exception);
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref syncInProgress, 0);
-                }
-            }, null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+            throw new InvalidOperationException("Automatic full-database pushes are disabled; use the authenticated sync endpoint.");
         }
 
         public static string SettingsFilePath { get { return AppSettingsPath; } }
@@ -409,11 +460,7 @@ namespace PrintCraftCrm.Data
 
         private static CloudSettings LoadSettings()
         {
-            if (!File.Exists(AppSettingsPath)) return null;
-            var json = File.ReadAllText(AppSettingsPath);
-            var master = ValidateTarget(ReadJsonString(json, "MasterConnectionString"), MasterServer, MasterLogin);
-            var tenant = ValidateTarget(ReadJsonString(json, "TenantConnectionString"), TenantServer, TenantLogin);
-            return new CloudSettings(master, tenant);
+            return null;
         }
 
         private static string ReadJsonString(string json, string key)

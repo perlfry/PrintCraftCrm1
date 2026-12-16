@@ -141,7 +141,8 @@ ORDER BY c.FirstName,c.LastName;";
             if (canUseActions && !await IsTierAvailableAsync(connection, request.TierId, cancellationToken)) return BadRequest(new ClientApiErrorResponse { Error = "The selected client tier is no longer active. Refresh the tier list and try again." });
             if (!canUseActions) request.TierId = null;
             const string sql = @"INSERT dbo.Clients (ClientCode,FirstName,MiddleName,LastName,CompanyName,ContactNumber,EmailAddress,Address,LoyaltyPoints,TierId,IsActive,CreatedAt)
-OUTPUT INSERTED.ClientId VALUES (@ClientCode,@FirstName,NULLIF(@MiddleName,N''),@LastName,@CompanyName,@ContactNumber,@EmailAddress,@Address,0,@TierId,1,SYSUTCDATETIME());";
+VALUES (@ClientCode,@FirstName,NULLIF(@MiddleName,N''),@LastName,@CompanyName,@ContactNumber,@EmailAddress,@Address,0,@TierId,1,SYSUTCDATETIME());
+SELECT CONVERT(int,SCOPE_IDENTITY());";
             await using var command = new SqlCommand(sql, connection);
             AddClientParameters(command, request);
             command.Parameters.Add("@ClientCode", SqlDbType.NVarChar, 50).Value = "CL-" + Guid.NewGuid().ToString("N").Substring(0, 20).ToUpperInvariant();

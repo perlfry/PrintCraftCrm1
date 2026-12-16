@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Mail;
+using System.Net.Sockets;
 using System.Threading.Tasks;
-using System.Xml;
+using System.Web.Script.Serialization;
 using PrintCraftCrm.Data;
 
 namespace PrintCraftCrm.Services
@@ -12,21 +15,30 @@ namespace PrintCraftCrm.Services
     {
         public bool Delivered { get; private set; }
         public string DeliveryStatus { get; private set; }
+        public string Diagnostic { get; private set; }
 
-        internal EmailNotificationResult(bool delivered, string deliveryStatus)
+        internal EmailNotificationResult(bool delivered, string deliveryStatus, string diagnostic)
         {
             Delivered = delivered;
             DeliveryStatus = deliveryStatus;
+            Diagnostic = diagnostic;
         }
     }
 
     public sealed class EmailNotificationService
     {
         private readonly FrontDeskRepository repository;
+        private readonly IDictionary<string, string> configuration;
 
         public EmailNotificationService(FrontDeskRepository repository)
+            : this(repository, LoadConfiguration())
+        {
+        }
+
+        public EmailNotificationService(FrontDeskRepository repository, IDictionary<string, string> configuration)
         {
             this.repository = repository ?? throw new ArgumentNullException("repository");
+            this.configuration = configuration ?? throw new ArgumentNullException("configuration");
         }
 
         public EmailNotificationResult SendCustomerEmail(int printOrderId, string recipientEmail, string subject, string message, string sentBy, int staffUserId, bool recordInLog)
@@ -36,56 +48,103 @@ namespace PrintCraftCrm.Services
             if (string.IsNullOrWhiteSpace(subject)) throw new ArgumentException("An email subject is required.", "subject");
             if (string.IsNullOrWhiteSpace(message)) throw new ArgumentException("An email message is required.", "message");
 
-            var host = Setting("SmtpHost", "smtp.gmail.com");
-            var portValue = Setting("SmtpPort", "587");
-            int port;
-            if (!int.TryParse(portValue, out port) || port < 1 || port > 65535) throw new InvalidOperationException("SmtpPort must be a valid TCP port number.");
-            var user = Setting("SmtpUser", string.Empty);
-            var password = Setting("SmtpPass", string.Empty);
-            var delivered = false;
-
-            if (!string.IsNullOrWhiteSpace(user) && !string.IsNullOrWhiteSpace(password))
-            {
-                try
-                {
-                    using (var mail = new MailMessage())
-                    {
-                        mail.From = new MailAddress(user.Trim());
-                        mail.To.Add(new MailAddress(recipientEmail.Trim()));
-                        mail.Subject = subject.Trim();
-                        mail.Body = message.Trim();
-                        mail.IsBodyHtml = false;
-                        using (var client = new SmtpClient(host, port))
-                        {
-                            client.EnableSsl = true;
-                            client.DeliveryMethod = SmtpDeliveryMethod.Network;
-                            client.UseDefaultCredentials = false;
-                            client.Credentials = new NetworkCredential(user, password);
-                            client.Send(mail);
-                        }
-                    }
-                    delivered = true;
-                }
-                catch (SmtpException)
-                {
-                    delivered = false;
-                }
-            }
-
-            var deliveryStatus = delivered ? "Sent" : "Logged (Offline/Demo)";
+            var branchName = repository.GetBranchNameForStaff(staffUserId);
+            var result = TrySendAsync(recipientEmail.Trim(), subject.Trim(), BuildHtml("Customer", branchName, "Order #" + printOrderId, message.Trim()), message.Trim()).GetAwaiter().GetResult();
+            var delivered = result.Item1;
+            var deliveryStatus = delivered ? "Sent via Gmail" : "Offline Queued";
             repository.LogProductionCustomerEmail(printOrderId, recipientEmail, subject, message, deliveryStatus, sentBy, staffUserId, recordInLog);
-            return new EmailNotificationResult(delivered, deliveryStatus);
+            return new EmailNotificationResult(delivered, deliveryStatus, result.Item2);
         }
 
-        private static string Setting(string key, string defaultValue)
+        public async Task<EmailNotificationResult> SendFollowUpEmailAsync(int clientId, string clientName, string branchName, string reference, string recipientEmail, string subject, string details, string sentBy)
         {
-            var configurationFile = AppDomain.CurrentDomain.SetupInformation.ConfigurationFile;
-            if (string.IsNullOrWhiteSpace(configurationFile) || !File.Exists(configurationFile)) return defaultValue;
-            var document = new XmlDocument();
-            document.Load(configurationFile);
-            var setting = document.SelectSingleNode("/configuration/appSettings/add[@key='" + key + "']");
-            var value = setting == null || setting.Attributes == null || setting.Attributes["value"] == null ? null : setting.Attributes["value"].Value;
-            return string.IsNullOrWhiteSpace(value) ? defaultValue : value.Trim();
+            if (clientId <= 0) throw new ArgumentOutOfRangeException("clientId");
+            if (string.IsNullOrWhiteSpace(clientName)) throw new ArgumentException("A client name is required.", "clientName");
+            if (string.IsNullOrWhiteSpace(reference)) throw new ArgumentException("A reference is required.", "reference");
+            if (string.IsNullOrWhiteSpace(recipientEmail)) throw new ArgumentException("A recipient email address is required.", "recipientEmail");
+            if (string.IsNullOrWhiteSpace(subject)) throw new ArgumentException("An email subject is required.", "subject");
+            if (string.IsNullOrWhiteSpace(details)) throw new ArgumentException("Email details are required.", "details");
+
+            var body = details.Trim();
+            var result = await TrySendAsync(recipientEmail.Trim(), subject.Trim(), BuildHtml(clientName.Trim(), branchName, reference.Trim(), body), body).ConfigureAwait(false);
+            var status = result.Item1 ? "Sent via Gmail" : "Offline Queued";
+            repository.LogCustomerFollowUpEmail(clientId, reference.Trim(), clientName.Trim(), recipientEmail.Trim(), subject.Trim(), body, status, sentBy);
+            return new EmailNotificationResult(result.Item1, status, result.Item2);
+        }
+
+        private async Task<Tuple<bool, string>> TrySendAsync(string recipientEmail, string subject, string htmlBody, string textBody)
+        {
+            var host = GetSetting("EmailSettings:SmtpHost");
+            var portValue = GetSetting("EmailSettings:SmtpPort");
+            var senderEmail = GetSetting("EmailSettings:SenderEmail");
+            var senderName = GetSetting("EmailSettings:SenderName");
+            var appPassword = GetSetting("EmailSettings:AppPassword");
+            bool enableSsl;
+            int port;
+            if (string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(senderEmail) || string.IsNullOrWhiteSpace(appPassword))
+                return Tuple.Create(false, "Gmail SMTP settings are incomplete.");
+            if (!int.TryParse(portValue, out port) || port < 1 || port > 65535 || !bool.TryParse(GetSetting("EmailSettings:EnableSsl"), out enableSsl))
+                return Tuple.Create(false, "Gmail SMTP port or SSL setting is invalid.");
+
+            try
+            {
+                using (var mail = new MailMessage())
+                {
+                    mail.From = new MailAddress(senderEmail.Trim(), string.IsNullOrWhiteSpace(senderName) ? "PrintCraft" : senderName.Trim());
+                    mail.To.Add(new MailAddress(recipientEmail));
+                    mail.Subject = subject;
+                    mail.Body = htmlBody;
+                    mail.AlternateViews.Add(AlternateView.CreateAlternateViewFromString(textBody, null, "text/plain"));
+                    mail.IsBodyHtml = true;
+                    using (var client = new SmtpClient(host.Trim(), port))
+                    {
+                        client.EnableSsl = enableSsl;
+                        client.Timeout = 10000;
+                        client.DeliveryMethod = SmtpDeliveryMethod.Network;
+                        client.UseDefaultCredentials = false;
+                        client.Credentials = new NetworkCredential(senderEmail.Trim(), appPassword.Replace(" ", string.Empty));
+                        await client.SendMailAsync(mail).ConfigureAwait(false);
+                    }
+                }
+                return Tuple.Create(true, string.Empty);
+            }
+            catch (SmtpException exception) { return Tuple.Create(false, exception.Message); }
+            catch (WebException exception) { return Tuple.Create(false, exception.Message); }
+            catch (IOException exception) { return Tuple.Create(false, exception.Message); }
+            catch (SocketException exception) { return Tuple.Create(false, exception.Message); }
+            catch (FormatException exception) { return Tuple.Create(false, exception.Message); }
+        }
+
+        private static string BuildHtml(string clientName, string branchName, string reference, string details)
+        {
+            var safeBranch = string.IsNullOrWhiteSpace(branchName) ? "PrintCraft" : branchName.Trim();
+            var safeTenant = TenantContext.CurrentTenantName;
+            var safeDetails = WebUtility.HtmlEncode(details).Replace("\r\n", "<br />").Replace("\n", "<br />");
+            return "<html><body style='margin:0;background:#f1f5f9;font-family:Arial,sans-serif;color:#0f172a'><div style='max-width:640px;margin:24px auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden'><div style='padding:20px 24px;background:#0f172a;color:#fff;font-size:20px;font-weight:bold'>PrintCraft</div><div style='padding:24px'><p>Hello " + WebUtility.HtmlEncode(clientName) + ",</p><p>" + safeDetails + "</p><div style='margin-top:20px;padding:14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px'><strong>Reference:</strong> " + WebUtility.HtmlEncode(reference) + "<br /><strong>Tenant:</strong> " + WebUtility.HtmlEncode(safeTenant) + "<br /><strong>Branch:</strong> " + WebUtility.HtmlEncode(safeBranch) + "</div><p style='margin-top:24px;color:#64748b'>Thank you,<br />" + WebUtility.HtmlEncode(safeBranch) + "</p></div></div></body></html>";
+        }
+
+        private static IDictionary<string, string> LoadConfiguration()
+        {
+            var settings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.Development.json");
+            if (!File.Exists(path)) return settings;
+
+            var root = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }
+                .DeserializeObject(File.ReadAllText(path)) as IDictionary<string, object>;
+            object emailSettingsValue;
+            if (root == null || !root.TryGetValue("EmailSettings", out emailSettingsValue)) return settings;
+            var emailSettings = emailSettingsValue as IDictionary<string, object>;
+            if (emailSettings == null) return settings;
+
+            foreach (var setting in emailSettings)
+                settings["EmailSettings:" + setting.Key] = Convert.ToString(setting.Value, CultureInfo.InvariantCulture);
+            return settings;
+        }
+
+        private string GetSetting(string key)
+        {
+            string value;
+            return configuration.TryGetValue(key, out value) ? value : null;
         }
     }
 

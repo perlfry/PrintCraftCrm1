@@ -490,7 +490,9 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 var ticket = CreateOptionCombo(340, 40, 300, options.Orders, "TicketNumber", "PrintOrderId");
                 var type = CreateDropDown(24, 126, 200); type.Items.AddRange(new object[] { "Feedback", "Complaint" }); type.SelectedIndex = 0;
                 var status = CreateDropDown(242, 126, 200); status.Items.AddRange(new object[] { "Pending", "In Progress" }); status.SelectedIndex = 0;
-                var subject = new TextBox { Location = new Point(460, 126), Size = new Size(180, 34), Font = new Font("Segoe UI", 9.5F), MaxLength = 150 };
+                var subject = CreateDropDown(460, 126, 180);
+                subject.Items.AddRange(new object[] { "Print Quality / Color Issue", "Late Turnaround / Delivery", "Wrong Size or Finishing", "Billing / Invoice Inquiry", "General Service Feedback", "Other" });
+                subject.SelectedIndex = 0;
                 var message = new TextBox { Location = new Point(24, 212), Size = new Size(616, 96), Multiline = true, ScrollBars = ScrollBars.Vertical, Font = new Font("Segoe UI", 9.5F), MaxLength = 1000 };
                 foreach (var combo in new[] { client, ticket, type, status }) combo.DrawItem += OrderFilterDrawItem;
                 Action filterTicketsForClient = delegate
@@ -507,7 +509,6 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 };
                 client.SelectedValueChanged += delegate { filterTicketsForClient(); };
                 filterTicketsForClient();
-                SetCue(subject, "Enter concise subject...");
                 SetCue(message, "Describe the customer's feedback or issue...");
                 card.Controls.Add(FeedbackFormLabel("Client *", 24, 20, 300));
                 card.Controls.Add(FeedbackFormLabel("Print Order Ticket *", 340, 20, 300));
@@ -523,7 +524,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 create.Location = new Point(568, 458); create.Size = new Size(124, 38); create.BackColor = Orange; create.ForeColor = Color.White; create.FlatAppearance.BorderColor = Orange;
                 create.Click += delegate
                 {
-                    if (client.SelectedValue == null || ticket.SelectedValue == null || type.SelectedItem == null || status.SelectedItem == null || string.IsNullOrWhiteSpace(subject.Text) || string.IsNullOrWhiteSpace(message.Text))
+                    if (client.SelectedValue == null || ticket.SelectedValue == null || type.SelectedItem == null || status.SelectedItem == null || subject.SelectedItem == null || string.IsNullOrWhiteSpace(message.Text))
                     {
                         MessageBox.Show(dialog, "Please complete all required fields before creating the case.", "Feedback details required", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
@@ -531,7 +532,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     if (MessageBox.Show(dialog, "Are you sure you want to create this customer case?", "Confirm create", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                     try
                     {
-                        ApiPost<MutationResponse>("api/frontdesk/feedback-complaints/cases", new { StaffUserId = staffUserId, ClientId = Convert.ToInt32(client.SelectedValue, CultureInfo.InvariantCulture), PrintOrderId = Convert.ToInt32(ticket.SelectedValue, CultureInfo.InvariantCulture), Type = Convert.ToString(type.SelectedItem), Subject = subject.Text.Trim(), Message = message.Text.Trim(), ResolutionStatus = Convert.ToString(status.SelectedItem) });
+                        ApiPost<MutationResponse>("api/frontdesk/feedback-complaints/cases", new { StaffUserId = staffUserId, ClientId = Convert.ToInt32(client.SelectedValue, CultureInfo.InvariantCulture), PrintOrderId = Convert.ToInt32(ticket.SelectedValue, CultureInfo.InvariantCulture), Type = Convert.ToString(type.SelectedItem), Subject = Convert.ToString(subject.SelectedItem), Message = message.Text.Trim(), ResolutionStatus = Convert.ToString(status.SelectedItem) });
                         dialog.DialogResult = DialogResult.OK;
                         dialog.Close();
                     }

@@ -5,6 +5,8 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -19,6 +21,7 @@ namespace PrintCraftCrm.Forms.SuperAdmin
         private readonly List<StatusPillLabel> metricStatuses = new List<StatusPillLabel>();
         private readonly List<Panel> metricCards = new List<Panel>();
         private readonly Timer healthRefreshTimer = new Timer { Interval = 15000 };
+        private readonly ToolTip cloudStatusToolTip = new ToolTip();
         private DataGridView nodesGrid;
         private StatusPillLabel nodeCount;
         private Label lastChecked;
@@ -26,7 +29,9 @@ namespace PrintCraftCrm.Forms.SuperAdmin
         private StatusPillLabel recoveryBadge;
         private SuperAdminHealthDto health;
         private bool cloudProbeInProgress;
+        private bool hasCloudProbeResult;
         private DateTime lastCloudProbeUtc = DateTime.MinValue;
+        private readonly System.Threading.CancellationTokenSource cloudProbeLifetime = new System.Threading.CancellationTokenSource();
         private readonly FrontDeskRepository repository = new FrontDeskRepository();
         private readonly CloudSyncService cloudSync = new CloudSyncService();
 
@@ -35,7 +40,7 @@ namespace PrintCraftCrm.Forms.SuperAdmin
             BuildPage(); LoadHealth();
             healthRefreshTimer.Tick += delegate { if (Visible && !IsDisposed) LoadHealth(false); };
             Shown += delegate { healthRefreshTimer.Start(); };
-            FormClosed += delegate { healthRefreshTimer.Stop(); };
+            FormClosed += delegate { healthRefreshTimer.Stop(); cloudProbeLifetime.Cancel(); };
         }
 
         private void BuildPage()
@@ -43,10 +48,22 @@ namespace PrintCraftCrm.Forms.SuperAdmin
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = Canvas, Margin = Padding.Empty, Padding = Padding.Empty, AutoScroll = true };
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 82F)); layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 92F)); layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F)); layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 70F));
             var header = new Panel { Dock = DockStyle.Fill, BackColor = Canvas };
-            header.Controls.Add(PageHeading("Cloud Sync & DB Health", "Monitor replication, database nodes, and backup recovery points."));
+            var heading = PageHeading("Cloud Sync & DB Health", "Monitor replication, database nodes, and backup recovery points.");
+            var title = heading.Controls.OfType<Label>().FirstOrDefault(label => label.Text == "Cloud Sync & DB Health");
+            header.Controls.Add(heading);
             var export = ActionButton("Export Backup", false); export.Size = new Size(120, 36); export.Location = new Point(0, 3); export.Anchor = AnchorStyles.Top | AnchorStyles.Right; export.Click += delegate { ExportBackup(); };
-            var sync = ActionButton("Sync Now", true); sync.Size = new Size(92, 36); sync.Location = new Point(0, 3); sync.Anchor = AnchorStyles.Top | AnchorStyles.Right; sync.Click += delegate { Sync(); };
-            header.Controls.Add(export); header.Controls.Add(sync); header.Resize += delegate { sync.Left = header.ClientSize.Width - sync.Width; export.Left = sync.Left - export.Width - 8; };
+            var sync = ActionButton("Sync Now (Push to Cloud)", true); sync.Size = new Size(196, 36); sync.Location = new Point(0, 3); sync.Anchor = AnchorStyles.Top | AnchorStyles.Right; sync.Click += delegate { Sync(); };
+            var pull = ActionButton("Pull from Cloud -> Local", false); pull.Size = new Size(184, 36); pull.Location = new Point(0, 3); pull.Anchor = AnchorStyles.Top | AnchorStyles.Right; pull.Click += delegate { Pull(); };
+            header.Controls.Add(export); header.Controls.Add(sync); header.Controls.Add(pull);
+            Action layoutHeader = delegate
+            {
+                sync.Left = header.ClientSize.Width - sync.Width;
+                pull.Left = sync.Left - pull.Width - 8;
+                export.Left = pull.Left - export.Width - 8;
+                if (title != null) title.Width = Math.Max(220, export.Left - title.Left - 12);
+            };
+            header.Resize += delegate { layoutHeader(); };
+            layoutHeader();
             layout.Controls.Add(header, 0, 0);
 
             var metrics = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, BackColor = Canvas, Margin = new Padding(0, 0, 0, 10), Padding = Padding.Empty };
@@ -100,7 +117,9 @@ namespace PrintCraftCrm.Forms.SuperAdmin
         {
             try
             {
+                var previousCloudNodes = health == null || health.Nodes == null ? new List<SuperAdminDatabaseNodeDto>() : health.Nodes.Where(node => node.Role == "Cloud Backup").ToList();
                 health = LoadLocalHealth();
+                health.Nodes.AddRange(previousCloudNodes);
                 var nodes = health == null || health.Nodes == null ? new List<SuperAdminDatabaseNodeDto>() : health.Nodes;
                 var branchNodes = nodes.Where(item => item.Role == "Branch Endpoint").ToList();
                 var online = branchNodes.Count(item => item.LastHeartbeat.HasValue); var activeBranches = branchNodes.Count(item => item.IsActive);
@@ -111,13 +130,11 @@ namespace PrintCraftCrm.Forms.SuperAdmin
                 metricValues[2].Text = activeBranches.ToString(CultureInfo.InvariantCulture) + " / " + branchNodes.Count.ToString(CultureInfo.InvariantCulture);
                 metricNotes[2].Text = online == branchNodes.Count && branchNodes.Count > 0 ? "Active branches of registered branches · all online" : (branchNodes.Count - online).ToString(CultureInfo.InvariantCulture) + " branch endpoints unreachable";
                 metricStatuses[1].SetStatus(health != null && health.PeakBranchLatencyMs > 0 && health.PeakBranchLatencyMs <= 100 ? "Within SLA" : "Needs review", health != null && health.PeakBranchLatencyMs > 0 && health.PeakBranchLatencyMs <= 100 ? "Healthy" : "Warning");
-                metricStatuses[2].SetStatus(online == branchNodes.Count && branchNodes.Count > 0 ? "All online" : "Needs review", online == branchNodes.Count && branchNodes.Count > 0 ? "Healthy" : "Warning");
                 var backup = health?.Backup;
                 metricValues[3].Text = backup?.CreatedAt.HasValue == true ? ToPht(backup.CreatedAt.Value).ToString("hh:mm tt", CultureInfo.InvariantCulture) : "Never";
                 metricNotes[3].Text = backup?.CreatedAt.HasValue == true ? PhtDateTime(backup.CreatedAt, "dd MMM yyyy") + " · Checksum verified" : "No verified snapshot exported";
                 metricStatuses[3].SetStatus(backup == null ? "No backup" : "Verified", backup == null ? "Warning" : "Healthy");
                 BindNodesGrid(nodes);
-                nodeCount.SetStatus(online.ToString(CultureInfo.InvariantCulture) + " online", online == branchNodes.Count && branchNodes.Count > 0 ? "Healthy" : "Warning");
                 lastChecked.Text = "Last checked " + PhtDateTime(DateTime.UtcNow, "hh:mm:ss tt");
                 recoveryText.Text = backup == null
                     ? "No exported JSON snapshot yet. Select Export Backup to create and verify one."
@@ -131,8 +148,8 @@ namespace PrintCraftCrm.Forms.SuperAdmin
         private void BindNodesGrid(IEnumerable<SuperAdminDatabaseNodeDto> nodes)
         {
             var table = new DataTable();
-            table.Columns.Add("Database / branch node", typeof(string)); table.Columns.Add("Location", typeof(string)); table.Columns.Add("Role", typeof(string)); table.Columns.Add("Response lag", typeof(string)); table.Columns.Add("Replica lag", typeof(string)); table.Columns.Add("Last heartbeat", typeof(string)); table.Columns.Add("Health", typeof(string)); table.Columns.Add("Diagnostic", typeof(string));
-            foreach (var node in nodes) table.Rows.Add(node.Node, node.Region, node.Role, node.LatencyMs.HasValue ? node.LatencyMs.Value.ToString("N0", CultureInfo.InvariantCulture) + " ms" : "—", node.ReplicaLagMs.HasValue ? node.ReplicaLagMs.Value.ToString("N0", CultureInfo.InvariantCulture) + " ms" : "—", PhtDateTime(node.LastHeartbeat, "hh:mm:ss tt"), node.Health, node.Diagnostic ?? string.Empty);
+            table.Columns.Add("Database / branch node", typeof(string)); table.Columns.Add("Location", typeof(string)); table.Columns.Add("Role", typeof(string)); table.Columns.Add("Response lag", typeof(string)); table.Columns.Add("Replica lag", typeof(string)); table.Columns.Add("Last heartbeat", typeof(string)); table.Columns.Add("Health", typeof(string)); table.Columns.Add("Local rows", typeof(string)); table.Columns.Add("Cloud rows", typeof(string)); table.Columns.Add("Diagnostic", typeof(string));
+            foreach (var node in nodes) table.Rows.Add(node.Node, node.Region, node.Role, node.LatencyMs.HasValue ? node.LatencyMs.Value.ToString("N0", CultureInfo.InvariantCulture) + " ms" : "—", node.ReplicaLagMs.HasValue ? node.ReplicaLagMs.Value.ToString("N0", CultureInfo.InvariantCulture) + " ms" : "—", PhtDateTime(node.LastHeartbeat, "hh:mm:ss tt"), node.Health, node.LocalRows.HasValue ? node.LocalRows.Value.ToString("N0", CultureInfo.InvariantCulture) : "Unavailable", node.CloudRows.HasValue ? node.CloudRows.Value.ToString("N0", CultureInfo.InvariantCulture) : "Unavailable", node.Diagnostic ?? string.Empty);
             nodesGrid.DataSource = table;
             if (nodesGrid.Columns.Contains("Response lag")) nodesGrid.Columns["Response lag"].FillWeight = 78;
             if (nodesGrid.Columns.Contains("Replica lag")) nodesGrid.Columns["Replica lag"].FillWeight = 78;
@@ -145,15 +162,18 @@ namespace PrintCraftCrm.Forms.SuperAdmin
         private async void RequestCloudProbe(bool force = false)
         {
             var now = DateTime.UtcNow;
-            if (cloudProbeInProgress || (!force && now - lastCloudProbeUtc < TimeSpan.FromMinutes(1))) return;
+            if (cloudProbeInProgress || (!force && now - lastCloudProbeUtc < TimeSpan.FromSeconds(15))) return;
             cloudProbeInProgress = true;
             lastCloudProbeUtc = now;
-            metricStatuses[2].SetStatus("Checking cloud", "Warning");
-            metricNotes[2].Text = "Checking remote cloud SQL targets...";
-            nodeCount.SetStatus("Checking cloud", "Warning");
+            if (!hasCloudProbeResult)
+            {
+                metricStatuses[2].SetStatus("Checking cloud", "Warning");
+                metricNotes[2].Text = "Checking remote cloud SQL targets...";
+                nodeCount.SetStatus("Checking cloud", "Warning");
+            }
             try
             {
-                var probes = await Task.Run(() => cloudSync.ProbeCloudTargets());
+                var probes = await cloudSync.ProbeCloudTargetsAsync(CompanyId, StaffUserId, cloudProbeLifetime.Token);
                 if (IsDisposed || health == null) return;
                 health.Nodes.RemoveAll(node => node.Role == "Cloud Backup");
                 foreach (var probe in probes)
@@ -164,23 +184,71 @@ namespace PrintCraftCrm.Forms.SuperAdmin
                         Region = "Remote cloud",
                         Role = "Cloud Backup",
                         LastHeartbeat = probe.LastChecked,
-                        Health = probe.IsReachable ? "Healthy" : probe.IsConfigured ? "Blocked" : "Warning",
+                        Health = probe.Health,
                         LatencyMs = probe.LatencyMs,
                         IsActive = probe.IsReachable,
+                        LocalRows = probe.LocalRows,
+                        CloudRows = probe.CloudRows,
                         Diagnostic = probe.Diagnostic
                     });
                 }
                 BindNodesGrid(health.Nodes);
                 var branchNodes = health.Nodes.Where(node => node.Role == "Branch Endpoint").ToList();
                 var reachableCloud = probes.Count(probe => probe.IsReachable);
-                var cloudHealthy = probes.Count > 0 && probes.All(probe => probe.IsConfigured && probe.IsReachable);
-                lastChecked.Text = "Tenant A cloud target " + (cloudHealthy ? "reachable" : reachableCloud.ToString(CultureInfo.InvariantCulture) + "/" + probes.Count.ToString(CultureInfo.InvariantCulture) + " reachable") + " · " + PhtDateTime(DateTime.UtcNow, "hh:mm:ss tt");
+                hasCloudProbeResult = true;
+                var cloudStatus = reachableCloud.ToString(CultureInfo.InvariantCulture) + " / 4 Cloud Connected";
+                var errors = probes.Where(probe => !probe.IsReachable).Select(probe => probe.Target + ": " + (string.IsNullOrWhiteSpace(probe.Diagnostic) ? probe.Health : probe.Diagnostic)).ToArray();
+                var tooltip = errors.Length == 0 && probes.Count == 4 ? "All four configured cloud database pairs are connected." : string.Join(Environment.NewLine, errors.Length == 0 ? new[] { "Expected four cloud pairs; API returned " + probes.Count.ToString(CultureInfo.InvariantCulture) + "." } : errors);
+                nodeCount.SetStatus(cloudStatus, reachableCloud == 4 && probes.Count == 4 ? "Healthy" : "Warning");
+                metricStatuses[2].SetStatus(cloudStatus, reachableCloud == 4 && probes.Count == 4 ? "Healthy" : "Warning");
+                metricNotes[2].Text = reachableCloud == 4 && probes.Count == 4 ? "All four cloud database pairs connected" : string.Join(" · ", errors);
+                cloudStatusToolTip.SetToolTip(nodeCount, tooltip);
+                cloudStatusToolTip.SetToolTip(metricStatuses[2], tooltip);
+                cloudStatusToolTip.SetToolTip(metricNotes[2], tooltip);
+                lastChecked.Text = cloudStatus + " · " + PhtDateTime(DateTime.UtcNow, "hh:mm:ss tt");
+            }
+            catch (TaskCanceledException exception)
+            {
+                if (!cloudProbeLifetime.IsCancellationRequested) SetCloudProbeFailure("Cloud check timed out — retrying in background", exception.Message);
+            }
+            catch (WebException exception)
+            {
+                SetCloudProbeFailure("Local API unavailable — retrying in background", exception.Message);
+            }
+            catch (HttpRequestException exception)
+            {
+                SetCloudProbeFailure("Cloud check unavailable — retrying in background", exception.Message);
             }
             catch (Exception exception)
             {
-                if (!IsDisposed) { lastChecked.Text = "Cloud check failed · " + exception.Message; ShowPageError("Cloud database connectivity could not be verified.", exception); }
+                SetCloudProbeFailure("Cloud check failed — retrying in background", exception.Message);
             }
             finally { cloudProbeInProgress = false; }
+        }
+
+        private void SetCloudProbeFailure(string message, string diagnostic)
+        {
+            if (IsDisposed) return;
+            hasCloudProbeResult = true;
+            if (health != null && health.Nodes != null)
+            {
+                foreach (var node in health.Nodes.Where(item => item.Role == "Cloud Backup"))
+                {
+                    node.Health = "Offline / Timeout";
+                    node.IsActive = false;
+                    node.CloudRows = null;
+                    node.LastHeartbeat = null;
+                    node.Diagnostic = diagnostic;
+                }
+                BindNodesGrid(health.Nodes);
+            }
+            nodeCount.SetStatus("Retrying cloud", "Warning");
+            metricStatuses[2].SetStatus("Retrying cloud", "Warning");
+            metricNotes[2].Text = message;
+            cloudStatusToolTip.SetToolTip(nodeCount, diagnostic);
+            cloudStatusToolTip.SetToolTip(metricStatuses[2], diagnostic);
+            cloudStatusToolTip.SetToolTip(metricNotes[2], diagnostic);
+            lastChecked.Text = message;
         }
 
         private SuperAdminHealthDto LoadLocalHealth()
@@ -256,13 +324,25 @@ namespace PrintCraftCrm.Forms.SuperAdmin
 
         private void Sync()
         {
-            if (MessageBox.Show(this, "Synchronize local tenant data to the configured cloud database now?", "Confirm cloud synchronization", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (MessageBox.Show(this, "Push local data from all four database pairs to their configured cloud databases? Existing cloud-only rows will be preserved.", "Confirm cloud synchronization", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             try
             {
-                var rowsProcessed = cloudSync.SyncFromLocal(Username);
-                MessageBox.Show(this, "Cloud synchronization completed. Rows processed: " + rowsProcessed.ToString("N0", CultureInfo.InvariantCulture), "Cloud synchronization", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                var rowsProcessed = cloudSync.SyncFromLocal(Username, CompanyId, StaffUserId);
+                MessageBox.Show(this, "Cloud push completed. Rows processed: " + rowsProcessed.ToString("N0", CultureInfo.InvariantCulture), "Cloud synchronization", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-            catch (Exception exception) { ShowPageError("Cloud synchronization did not complete.", exception); }
+            catch (Exception exception) { ShowPageError("Cloud push did not complete.", exception); }
+            finally { LoadHealth(false); RequestCloudProbe(true); }
+        }
+
+        private void Pull()
+        {
+            if (MessageBox.Show(this, "Pull rows from all four cloud databases into local databases? This only inserts or updates rows; it never deletes local rows, even if a cloud database is empty.", "Confirm cloud restore", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            try
+            {
+                var rowsProcessed = cloudSync.PullFromCloud(CompanyId, StaffUserId);
+                MessageBox.Show(this, "Cloud pull completed. Rows processed: " + rowsProcessed.ToString("N0", CultureInfo.InvariantCulture), "Cloud restore", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception exception) { ShowPageError("Cloud pull did not complete.", exception); }
             finally { LoadHealth(false); RequestCloudProbe(true); }
         }
 

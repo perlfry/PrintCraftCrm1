@@ -20,8 +20,6 @@ namespace PrintCraftCrm
             {
                 FrontDeskRepository.EnsureDatabaseAndSeed();
                 LocalApiHost.EnsureAvailable();
-                var cloudSync = new CloudSyncService();
-                if (System.IO.File.Exists(CloudSyncService.SettingsFilePath)) cloudSync.StartPeriodicBackup();
                 Application.Run(new LoginForm());
             }
             catch (Exception ex)

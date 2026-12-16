@@ -2,7 +2,6 @@
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'PrintCraftCrm'">
 	<Reference Include="System.Web.Extensions" />
 	<Reference Include="System.Configuration" />
-	<Compile Include="$(MSBuildProjectDirectory)\Data\TenantContext.cs" />
 	<Compile Remove="$(MSBuildProjectDirectory)\UI\SaaSThemeHelper.cs" />
 	<Compile Remove="Forms\MainAdminForm.cs;Forms\MainFrontDeskForm.cs;Forms\MainManagerForm.cs;Forms\MainProductionForm.cs;Forms\MainSuperAdminForm.cs;Forms\RoleWorkspaceForm.cs;Forms\Admin\AdminDashboardForm.cs" />
 	<Compile Include="$(MSBuildProjectDirectory)\Forms\FrontDesk\**\*.cs"

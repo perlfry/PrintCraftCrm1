@@ -300,7 +300,10 @@ SELECT CONVERT(int,SCOPE_IDENTITY());";
             catch (InvalidOperationException exception) { return Problem(statusCode: 409, title: "Insufficient branch stock", detail: exception.Message); }
             const string orderSql = @"INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt,BranchId,ProductionStatus)
 VALUES (@Ticket,@ClientId,@MaterialId,@Category,@Specifications,@Width,@Height,@Quantity,@Notes,N'Queued',@Cost,0,@Cost,N'Unpaid',DATEADD(day,7,SYSUTCDATETIME()),SYSUTCDATETIME(),@BranchId,N'Queued');
-UPDATE dbo.Enquiries SET Status=N'Converted' WHERE EnquiryId=@Id AND BranchId=@BranchId";
+DECLARE @PrintOrderId int=CONVERT(int,SCOPE_IDENTITY());
+UPDATE dbo.Enquiries SET Status=N'Converted' WHERE EnquiryId=@Id AND BranchId=@BranchId;
+SELECT @PrintOrderId;";
+            int printOrderId;
             await using (var command = new SqlCommand(orderSql, connection, transaction))
             {
                 command.Parameters.Add("@Ticket", SqlDbType.NVarChar, 50).Value = ticket;
@@ -317,8 +320,9 @@ UPDATE dbo.Enquiries SET Status=N'Converted' WHERE EnquiryId=@Id AND BranchId=@B
                 command.Parameters["@Cost"].Scale = 2;
                 command.Parameters.Add("@BranchId", SqlDbType.Int).Value = staff.BranchId;
                 command.Parameters.Add("@Id", SqlDbType.Int).Value = id;
-                await command.ExecuteNonQueryAsync(cancellationToken);
+                printOrderId = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
             }
+            await MaterialStockLedger.ConsumeForOrderAsync(connection, transaction, printOrderId, staff.BranchId, request.MaterialId, usage, ticket, staff.Username, cancellationToken);
             await InsertAudit(connection, transaction, staff, "Enquiry converted to print order", "EnquiryId=" + id.ToString(CultureInfo.InvariantCulture) + "; Ticket=" + ticket, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return Ok(new MutationResponse { EnquiryId = id, TicketNumber = ticket });
@@ -371,8 +375,8 @@ CASE WHEN EXISTS (SELECT 1 FROM dbo.Materials WHERE MaterialId=@MaterialId AND B
         command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return new("Inquiry selection invalid", "The selected client or material is unavailable.");
-        if (!reader.GetBoolean(0)) return new("Client unavailable", "The selected client is no longer active.");
-        if (!reader.GetBoolean(1)) return new("Material unavailable", "The selected material is no longer active.");
+        if (!Convert.ToBoolean(reader.GetValue(0), CultureInfo.InvariantCulture)) return new("Client unavailable", "The selected client is no longer active.");
+        if (!Convert.ToBoolean(reader.GetValue(1), CultureInfo.InvariantCulture)) return new("Material unavailable", "The selected material is no longer active.");
         return null;
     }
 

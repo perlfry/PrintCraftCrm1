@@ -73,7 +73,7 @@ ORDER BY s.SupplierName,m.MaterialName"
                     var oldCost = materialReader.GetDecimal(1);
                     await materialReader.CloseAsync();
                     int supplierId;
-                    await using (var createSupplier = new SqlCommand("INSERT dbo.Suppliers(SupplierName,Email,LeadTimeDays,Status) OUTPUT INSERTED.SupplierId VALUES(@Name,@Email,@Lead,N'Active')", actor.Connection, transaction))
+                    await using (var createSupplier = new SqlCommand("INSERT dbo.Suppliers(SupplierName,Email,LeadTimeDays,Status) VALUES(@Name,@Email,@Lead,N'Active'); SELECT CONVERT(int,SCOPE_IDENTITY());", actor.Connection, transaction))
                     {
                         createSupplier.Parameters.AddWithValue("@Name", name.Trim());
                         createSupplier.Parameters.AddWithValue("@Email", string.IsNullOrWhiteSpace(email) ? DBNull.Value : email.Trim());
@@ -123,7 +123,7 @@ ORDER BY s.SupplierName,m.MaterialName"
                     var email = Text(request, "ContactEmail").Trim();
                     if (string.IsNullOrWhiteSpace(supplierName) || supplierName.Length > 120 || email.Length > 100)
                         return BadRequest(new { error = "Choose an active supplier or enter valid supplier details." });
-                    await using var createSupplier = new SqlCommand("INSERT dbo.Suppliers(SupplierName,Email,LeadTimeDays,Status) OUTPUT INSERTED.SupplierId VALUES(@Name,@Email,0,N'Active')", actor.Connection, transaction);
+                    await using var createSupplier = new SqlCommand("INSERT dbo.Suppliers(SupplierName,Email,LeadTimeDays,Status) VALUES(@Name,@Email,0,N'Active'); SELECT CONVERT(int,SCOPE_IDENTITY());", actor.Connection, transaction);
                     createSupplier.Parameters.AddWithValue("@Name", supplierName);
                     createSupplier.Parameters.AddWithValue("@Email", string.IsNullOrWhiteSpace(email) ? DBNull.Value : email);
                     supplierId = Convert.ToInt32(await createSupplier.ExecuteScalarAsync(cancellationToken));

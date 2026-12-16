@@ -690,25 +690,176 @@ VALUES(@Type,@Version,@Content,@Format,N'Published',@Actor,SYSUTCDATETIME());";
         catch (Exception exception) { return ServiceError(exception, "Database integrity check failed"); }
     }
 
+    [HttpGet("health/cloud-sync")]
+    public async Task<IActionResult> GetCloudSyncStatus(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using (var context = await OpenSuperAdminContextAsync(cancellationToken)) { }
+            var pairs = await GetCloudPairsAsync(cancellationToken);
+            var probes = await Task.WhenAll(pairs.Select(pair => ProbeCloudSyncPairAsync(pair, cancellationToken)));
+            return Ok(probes);
+        }
+        catch (Exception exception) { return ServiceError(exception, "Cloud synchronization status failed"); }
+    }
+
+    private static async Task<CloudSyncPairStatus> ProbeCloudSyncPairAsync(CloudSyncPair pair, CancellationToken cancellationToken)
+    {
+        var status = new CloudSyncPairStatus { Pair = pair.Name, LocalDatabase = pair.LocalDatabase, CloudDatabase = pair.CloudDatabase };
+        var localProbe = TryCountAllowedRowsAsync(pair.LocalConnectionString, pair.Tables, cancellationToken);
+        var cloudProbe = ProbeCloudRowsAsync(pair, cancellationToken);
+        await Task.WhenAll(localProbe, cloudProbe);
+
+        var local = await localProbe;
+        var cloud = await cloudProbe;
+        status.LocalRows = local.Rows;
+        status.CloudRows = cloud.Rows;
+        status.Health = cloud.Health;
+        var diagnostics = new[]
+        {
+            string.IsNullOrWhiteSpace(local.Diagnostic) ? null : "Local: " + local.Diagnostic,
+            cloud.Diagnostic
+        }.Where(diagnostic => !string.IsNullOrWhiteSpace(diagnostic));
+        status.Diagnostic = string.Join(Environment.NewLine, diagnostics);
+        return status;
+    }
+
+    private static async Task<(long? Rows, string? Diagnostic)> TryCountAllowedRowsAsync(string connectionString, (string Table, string Key)[] tables, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return (await CountAllowedRowsAsync(connectionString, tables, cancellationToken), null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is SqlException or InvalidOperationException or TimeoutException or ArgumentException or OperationCanceledException or System.IO.IOException or System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException)
+        {
+            return (null, exception.Message);
+        }
+    }
+
+    private static async Task<(long? Rows, string Health, string? Diagnostic)> ProbeCloudRowsAsync(CloudSyncPair pair, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(pair.CloudConnectionString))
+            return (null, "Not configured", "Configure CloudBackupConnections:" + pair.ConfigurationKey + " using an environment variable or development secret store.");
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        using var linkedToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
+        try
+        {
+            var builder = new SqlConnectionStringBuilder(pair.CloudConnectionString)
+            {
+                ConnectTimeout = 4,
+                Encrypt = true,
+                TrustServerCertificate = true,
+                PersistSecurityInfo = false
+            };
+            var rows = await CountAllowedRowsAsync(builder.ConnectionString, pair.Tables, linkedToken.Token);
+            return (rows, "Connected", null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is SqlException or InvalidOperationException or TimeoutException or ArgumentException or OperationCanceledException or System.IO.IOException or System.Net.Sockets.SocketException or System.Security.Authentication.AuthenticationException)
+        {
+            return (null, "Offline / Timeout", exception.Message);
+        }
+    }
+
     [HttpPost("health/sync")]
-    public async Task<IActionResult> SyncToCloud(CancellationToken cancellationToken)
+    public Task<IActionResult> PushToCloud(CancellationToken cancellationToken) => SynchronizeCloudPairsAsync(false, cancellationToken);
+
+    [HttpPost("health/sync/pull")]
+    public Task<IActionResult> PullFromCloud(CancellationToken cancellationToken) => SynchronizeCloudPairsAsync(true, cancellationToken);
+
+    private async Task<IActionResult> SynchronizeCloudPairsAsync(bool pull, CancellationToken cancellationToken)
     {
         try
         {
             await using var context = await OpenSuperAdminContextAsync(cancellationToken);
-            var masterCloud = configuration.GetConnectionString("MasterCrm_cloud");
-            var tenantCloud = configuration.GetConnectionString("TenantCrm_cloud") ?? configuration["CloudBackup:TenantConnectionString"];
-            if (string.IsNullOrWhiteSpace(masterCloud) || string.IsNullOrWhiteSpace(tenantCloud))
-                return Problem(statusCode: StatusCodes.Status503ServiceUnavailable, title: "Cloud synchronization is not configured for the API", detail: "Configure ConnectionStrings:MasterCrm_cloud and ConnectionStrings:TenantCrm_cloud on the API host. The CRM deliberately sends synchronization requests through this API and does not connect to cloud SQL directly.");
-
-            var rows = await SynchronizeTenantAsync(context.Connection, tenantCloud, cancellationToken);
-            await AddAuditAsync(context.Connection, null, context, "Cloud Sync", "Sync completed", "Full local-to-cloud tenant sync completed. Rows processed: " + rows.ToString("N0", CultureInfo.InvariantCulture) + ".", cancellationToken);
-            var overview = await GetOverviewAsync(context.Connection, cancellationToken);
-            var nodes = await GetDatabaseNodesAsync(context.Connection, overview.LastCloudSync, cancellationToken);
-            var branchesChecked = nodes.Count(node => node.Role == "Branch Endpoint");
-            return Ok(new { rowsProcessed = rows, nodesChecked = branchesChecked, message = "Cloud synchronization completed and " + branchesChecked.ToString(CultureInfo.InvariantCulture) + " branch endpoints were checked." });
+            var pairs = await GetCloudPairsAsync(cancellationToken);
+            var totalRows = 0;
+            foreach (var pair in pairs)
+            {
+                if (string.IsNullOrWhiteSpace(pair.CloudConnectionString))
+                    throw new InvalidOperationException("CloudBackupConnections:" + pair.ConfigurationKey + " is not configured.");
+                var source = pull ? pair.CloudConnectionString : pair.LocalConnectionString;
+                var destination = pull ? pair.LocalConnectionString : pair.CloudConnectionString;
+                totalRows += await SynchronizeDatabaseAsync(source, destination, pair.Tables, deleteMissingRows: false, cancellationToken: cancellationToken);
+            }
+            var action = pull ? "Pull completed" : "Push completed";
+            await AddAuditAsync(context.Connection, null, context, "Cloud Sync", action, "All configured database pairs processed. Rows processed: " + totalRows.ToString("N0", CultureInfo.InvariantCulture) + ".", cancellationToken);
+            return Ok(new { rowsProcessed = totalRows, message = action + " for all configured database pairs." });
         }
-        catch (Exception exception) { return ServiceError(exception, "Cloud synchronization failed"); }
+        catch (Exception exception) { return ServiceError(exception, pull ? "Cloud pull failed" : "Cloud push failed"); }
+    }
+
+    private async Task<List<CloudSyncPair>> GetCloudPairsAsync(CancellationToken cancellationToken)
+    {
+        var master = DatabaseBootstrapper.BuildMasterConnectionString(configuration.GetConnectionString("PrintCraft_local"));
+        var tenantTables = GetTenantSyncTables();
+        var pairs = new List<CloudSyncPair>
+        {
+            CreateCloudPair("PrintCraft_Local <-> " + GetMasterCloudKey(), "PrintCraft_Local", GetMasterCloudKey(), GetMasterCloudKey(), master, GetMasterSyncTables())
+        };
+        for (var companyId = 1; companyId <= 3; companyId++)
+        {
+            var local = DatabaseBootstrapper.ResolveTenantConnectionString(master, companyId);
+            var resolvedDatabase = new SqlConnectionStringBuilder(local).InitialCatalog;
+            var localDatabase = GetExpectedTenantDatabaseName(companyId);
+            if (!string.Equals(resolvedDatabase, localDatabase, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Company " + companyId.ToString(CultureInfo.InvariantCulture) + " is routed to unexpected local database '" + resolvedDatabase + "'; expected '" + localDatabase + "'. No cloud sync was started.");
+            var cloudKey = companyId == 1 ? "TenantA_Cloud" : companyId == 2 ? "TenantB_Cloud" : "TenantC_Cloud";
+            pairs.Add(CreateCloudPair(localDatabase + " <-> " + cloudKey, localDatabase, cloudKey, cloudKey, local, tenantTables));
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        return pairs;
+    }
+
+    private string GetMasterCloudKey() => string.IsNullOrWhiteSpace(configuration["CloudBackupConnections:MasterCrm_Cloud"]) ? "Master_Cloud" : "MasterCrm_Cloud";
+
+    private static string GetExpectedTenantDatabaseName(int companyId) => companyId switch
+    {
+        1 => "TenantA_Local",
+        2 => "tenantB_local",
+        3 => "tenantC_local",
+        _ => throw new ArgumentOutOfRangeException(nameof(companyId))
+    };
+
+    private CloudSyncPair CreateCloudPair(string name, string localDatabase, string cloudDatabase, string configurationKey, string localConnectionString, (string Table, string Key)[] tables)
+    {
+        var cloudConnectionString = configuration["CloudBackupConnections:" + configurationKey];
+        if (!string.IsNullOrWhiteSpace(cloudConnectionString))
+        {
+            var builder = new SqlConnectionStringBuilder(cloudConnectionString) { ConnectTimeout = 5, Encrypt = true, TrustServerCertificate = true, PersistSecurityInfo = false };
+            cloudConnectionString = builder.ConnectionString;
+            cloudDatabase = builder.InitialCatalog;
+        }
+        return new CloudSyncPair(name, localDatabase, cloudDatabase, configurationKey, localConnectionString, cloudConnectionString, tables);
+    }
+
+    internal static (string Table, string Key)[] GetMasterSyncTables() => new[]
+    {
+        ("Companies", "CompanyId"), ("Devices", "DeviceId"), ("CompanyDatabases", "CompanyDatabaseId")
+    };
+
+    internal static (string Table, string Key)[] GetTenantSyncTables() => new[]
+    {
+        ("Branches","BranchId"),("Suppliers","SupplierId"),("Users","UserId"),("StaffUsers","StaffUserId"),("Clients","ClientId"),("Materials","MaterialId"),("MaterialStockBatches","BatchId"),("Promos","PromoId"),("ServiceCatalog","ServiceId"),("ClientTiers","TierId"),("LoyaltyTiers","LoyaltyTierId"),("Enquiries","EnquiryId"),("PrintOrders","PrintOrderId"),("MaterialOrderConsumptions","PrintOrderId"),("PaymentTransactions","PaymentTransactionId"),("Payments","PaymentId"),("MaterialMovements","MaterialMovementId"),("LoyaltyTransactions","LoyaltyTransactionId"),("FeedbackComplaints","FeedbackId"),("Equipment","EquipmentId"),("VoidRefundRequests","RequestId"),("CustomerNotifications","NotificationId"),("BranchEquipmentStatus","EquipmentName"),("TransactionOverrideRequests","OverrideRequestId"),("BiRetentionActions","ActionId"),("Subscriptions","SubscriptionId"),("SubscriptionPlans","PlanId"),("PlatformPolicies","PolicyId"),("AuditLogs","LogId")
+    };
+
+    private static async Task<long> CountAllowedRowsAsync(string connectionString, (string Table, string Key)[] tables, CancellationToken cancellationToken)
+    {
+        var builder = new SqlConnectionStringBuilder(connectionString) { ConnectTimeout = 4 };
+        await using var connection = new SqlConnection(builder.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        var allowedTables = string.Join(",", tables.Select(table => "N'" + table.Table.Replace("'", "''", StringComparison.Ordinal) + "'"));
+        var sql = "SELECT COALESCE(SUM(CONVERT(bigint,stats.row_count)),0) FROM sys.dm_db_partition_stats AS stats INNER JOIN sys.tables AS tableInfo ON tableInfo.object_id=stats.object_id INNER JOIN sys.schemas AS schemaInfo ON schemaInfo.schema_id=tableInfo.schema_id WHERE schemaInfo.name=N'dbo' AND stats.index_id IN(0,1) AND tableInfo.name IN(" + allowedTables + ");";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 4 };
+        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
     }
 
     [HttpGet("audit/filter-values")]
@@ -837,17 +988,27 @@ ELSE N'Recorded' END";
             }
         }
 
+        var masterCloudConnection = configuration["CloudBackupConnections:MasterCrm_Cloud"];
+        var masterCloudName = "MasterCrm_Cloud";
+        if (string.IsNullOrWhiteSpace(masterCloudConnection))
+        {
+            masterCloudConnection = configuration["CloudBackupConnections:Master_Cloud"];
+            masterCloudName = "Master_Cloud";
+        }
         var cloudTargets = new[]
         {
-            (Name: "Cloud master SQL", Region: "Cloud control", Connection: configuration.GetConnectionString("MasterCrm_cloud")),
-            (Name: "Cloud tenant SQL", Region: "Cloud tenant", Connection: configuration.GetConnectionString("TenantCrm_cloud") ?? configuration["CloudBackup:TenantConnectionString"])
+            (Name: masterCloudName, Region: "Cloud control", Connection: masterCloudConnection),
+            (Name: "TenantA_Cloud", Region: "Tenant A cloud", Connection: configuration["CloudBackupConnections:TenantA_Cloud"]),
+            (Name: "TenantB_Cloud", Region: "Tenant B cloud", Connection: configuration["CloudBackupConnections:TenantB_Cloud"]),
+            (Name: "TenantC_Cloud", Region: "Tenant C cloud", Connection: configuration["CloudBackupConnections:TenantC_Cloud"])
         };
         foreach (var target in cloudTargets)
         {
             if (string.IsNullOrWhiteSpace(target.Connection)) continue;
             try
             {
-                await using var connection = new SqlConnection(target.Connection);
+                var connectionBuilder = new SqlConnectionStringBuilder(target.Connection) { ConnectTimeout = 5 };
+                await using var connection = new SqlConnection(connectionBuilder.ConnectionString);
                 await connection.OpenAsync(cancellationToken);
                 var probe = await ProbeDatabaseAsync(connection, cancellationToken);
                 var lag = lastCloudSync.HasValue
@@ -1188,41 +1349,30 @@ SELECT s.Label,COUNT(es.Stage) FROM Stages s LEFT JOIN EnquiryStages es ON es.St
     }
     private static string QuoteIdentifier(string value) => "[" + value.Replace("]", "]]", StringComparison.Ordinal) + "]";
 
-    private static async Task<int> SynchronizeTenantAsync(SqlConnection source, string destinationConnectionString, CancellationToken cancellationToken)
+    internal static async Task<int> SynchronizeDatabaseAsync(string sourceConnectionString, string destinationConnectionString, (string Table, string Key)[] specs, bool deleteMissingRows, CancellationToken cancellationToken)
     {
-        var specs = new (string Table, string Key)[]
-        {
-            ("Branches","BranchId"),("Suppliers","SupplierId"),("Users","UserId"),("StaffUsers","StaffUserId"),("Clients","ClientId"),("Materials","MaterialId"),("MaterialStockBatches","BatchId"),("Promos","PromoId"),("ServiceCatalog","ServiceId"),("ClientTiers","TierId"),("LoyaltyTiers","LoyaltyTierId"),("Enquiries","EnquiryId"),("PrintOrders","PrintOrderId"),("MaterialOrderConsumptions","PrintOrderId"),("PaymentTransactions","PaymentTransactionId"),("Payments","PaymentId"),("MaterialMovements","MaterialMovementId"),("LoyaltyTransactions","LoyaltyTransactionId"),("FeedbackComplaints","FeedbackId"),("Equipment","EquipmentId"),("VoidRefundRequests","RequestId"),("CustomerNotifications","NotificationId"),("BranchEquipmentStatus","EquipmentName"),("TransactionOverrideRequests","OverrideRequestId"),("BiRetentionActions","ActionId"),("Subscriptions","SubscriptionId"),("SubscriptionPlans","PlanId"),("PlatformPolicies","PolicyId"),("AuditLogs","LogId")
-        };
+        await using var source = new SqlConnection(sourceConnectionString);
+        await source.OpenAsync(cancellationToken);
         await using var destination = new SqlConnection(destinationConnectionString);
         await destination.OpenAsync(cancellationToken);
-        await using (var schema = new SqlCommand("IF OBJECT_ID(N'dbo.Users',N'U') IS NOT NULL AND COL_LENGTH(N'dbo.Users',N'RequireTwoFactor') IS NULL ALTER TABLE dbo.Users ADD RequireTwoFactor BIT NULL; IF OBJECT_ID(N'dbo.Subscriptions',N'U') IS NOT NULL AND COL_LENGTH(N'dbo.Subscriptions',N'BillingCycle') IS NULL ALTER TABLE dbo.Subscriptions ADD BillingCycle NVARCHAR(20) NULL; IF OBJECT_ID(N'dbo.Subscriptions',N'U') IS NOT NULL AND COL_LENGTH(N'dbo.Subscriptions',N'SeatLimit') IS NULL ALTER TABLE dbo.Subscriptions ADD SeatLimit INT NULL; IF OBJECT_ID(N'dbo.SubscriptionPlans',N'U') IS NULL CREATE TABLE dbo.SubscriptionPlans(PlanId INT NOT NULL CONSTRAINT PK_SyncSubscriptionPlans PRIMARY KEY,PlanTier NVARCHAR(40) NOT NULL,MonthlyPrice DECIMAL(12,2) NULL,SeatLimit INT NULL,Description NVARCHAR(250) NULL,IsActive BIT NULL);", destination))
-            await schema.ExecuteNonQueryAsync(cancellationToken);
-        const string governanceSchemaSql = @"IF OBJECT_ID(N'dbo.PlatformPolicies',N'U') IS NULL CREATE TABLE dbo.PlatformPolicies(PolicyId INT NOT NULL PRIMARY KEY,PolicyType NVARCHAR(60) NOT NULL,Version NVARCHAR(20) NOT NULL,Content NVARCHAR(MAX) NOT NULL,ContentFormat NVARCHAR(20) NOT NULL DEFAULT N'Text',Status NVARCHAR(20) NOT NULL DEFAULT N'Published',UpdatedBy NVARCHAR(80) NOT NULL,UpdatedAt DATETIME2 NOT NULL);
-IF COL_LENGTH(N'dbo.PlatformPolicies',N'ContentFormat') IS NULL ALTER TABLE dbo.PlatformPolicies ADD ContentFormat NVARCHAR(20) NOT NULL CONSTRAINT DF_SyncPolicies_ContentFormat DEFAULT N'Text' WITH VALUES;
-IF COL_LENGTH(N'dbo.PlatformPolicies',N'Status') IS NULL ALTER TABLE dbo.PlatformPolicies ADD Status NVARCHAR(20) NOT NULL CONSTRAINT DF_SyncPolicies_Status DEFAULT N'Published' WITH VALUES;
-IF OBJECT_ID(N'dbo.AuditLogs',N'U') IS NULL CREATE TABLE dbo.AuditLogs(LogId INT NOT NULL PRIMARY KEY,UserRole NVARCHAR(30) NOT NULL,Username NVARCHAR(80) NOT NULL,Module NVARCHAR(60) NOT NULL,Action NVARCHAR(80) NOT NULL,Details NVARCHAR(500) NOT NULL,CreatedAt DATETIME2 NOT NULL,UserId INT NULL,BranchId INT NULL,Outcome NVARCHAR(20) NOT NULL DEFAULT N'Recorded');
-IF COL_LENGTH(N'dbo.AuditLogs',N'UserId') IS NULL ALTER TABLE dbo.AuditLogs ADD UserId INT NULL;
-IF COL_LENGTH(N'dbo.AuditLogs',N'BranchId') IS NULL ALTER TABLE dbo.AuditLogs ADD BranchId INT NULL;
-IF COL_LENGTH(N'dbo.AuditLogs',N'Outcome') IS NULL ALTER TABLE dbo.AuditLogs ADD Outcome NVARCHAR(20) NOT NULL CONSTRAINT DF_SyncAudit_Outcome DEFAULT N'Recorded' WITH VALUES;";
-        await using (var governanceSchema = new SqlCommand(governanceSchemaSql, destination))
-            await governanceSchema.ExecuteNonQueryAsync(cancellationToken);
+        await using (var marker = new SqlCommand("EXEC sys.sp_set_session_context @key=N'PrintCraftCloudSync',@value=1;", destination))
+            await marker.ExecuteNonQueryAsync(cancellationToken);
         var total = 0;
+        var sourceRowsByTable = new Dictionary<string, DataTable>(StringComparer.OrdinalIgnoreCase);
         foreach (var spec in specs)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            await EnsureDestinationSchemaAsync(source, destination, spec.Table, spec.Key, cancellationToken);
             var columns = await ReadSharedColumnsAsync(source, destination, spec.Table, cancellationToken);
-            if (!columns.Contains(spec.Key, StringComparer.OrdinalIgnoreCase)) continue;
+            if (!columns.Contains(spec.Key, StringComparer.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The allowlisted table '" + spec.Table + "' or its key column '" + spec.Key + "' is missing from one side of the database pair.");
             var quotedColumns = string.Join(",", columns.Select(QuoteIdentifier));
             var key = QuoteIdentifier(spec.Key);
             await using var select = new SqlCommand("SELECT " + quotedColumns + " FROM dbo." + QuoteIdentifier(spec.Table) + ";", source) { CommandTimeout = 120 };
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
             var rows = new DataTable(); rows.Load(reader);
-            if (rows.Rows.Count == 0) continue;
-            var updateColumns = columns.Where(c => !string.Equals(c, spec.Key, StringComparison.OrdinalIgnoreCase) && !string.Equals(c, "CreatedAt", StringComparison.OrdinalIgnoreCase)).ToArray();
-            var update = updateColumns.Length == 0 ? string.Empty : "UPDATE d SET " + string.Join(",", updateColumns.Select(c => "d." + QuoteIdentifier(c) + "=s." + QuoteIdentifier(c))) + " FROM dbo." + QuoteIdentifier(spec.Table) + " d INNER JOIN @Rows s ON s." + key + "=d." + key + ";";
-            var insertColumns = string.Join(",", columns.Select(c => "s." + QuoteIdentifier(c)));
-            var mergeSql = "DECLARE @Rows TABLE(" + string.Join(",", columns.Select(c => QuoteIdentifier(c) + " sql_variant NULL")) + ");";
+            sourceRowsByTable[spec.Table] = rows;
+            var updateColumns = columns.Where(c => !string.Equals(c, spec.Key, StringComparison.OrdinalIgnoreCase)).ToArray();
             // BulkCopy keeps each table transfer efficient and leaves transaction ownership with the destination.
             using var transaction = (SqlTransaction)await destination.BeginTransactionAsync(cancellationToken);
             try
@@ -1232,6 +1382,7 @@ IF COL_LENGTH(N'dbo.AuditLogs',N'Outcome') IS NULL ALTER TABLE dbo.AuditLogs ADD
                     var existingRows = await ReadExistingKeysAsync(destination, transaction, spec.Table, spec.Key, rows, cancellationToken);
                     var newRows = rows.Clone();
                     foreach (DataRow row in rows.Rows) if (!existingRows.Contains(Convert.ToString(row[spec.Key], CultureInfo.InvariantCulture) ?? string.Empty)) newRows.ImportRow(row);
+                    await ReconcileUsernameConflictsAsync(destination, transaction, spec.Table, spec.Key, newRows, cancellationToken);
                     if (newRows.Rows.Count > 0)
                     {
                         foreach (DataColumn column in newRows.Columns) bulk.ColumnMappings.Add(column.ColumnName, column.ColumnName);
@@ -1239,26 +1390,178 @@ IF COL_LENGTH(N'dbo.AuditLogs',N'Outcome') IS NULL ALTER TABLE dbo.AuditLogs ADD
                         total += newRows.Rows.Count;
                     }
                 }
-                foreach (DataRow row in rows.Rows)
+                if (updateColumns.Length > 0 && rows.Rows.Count > 0)
                 {
-                    var assignments = string.Join(",", updateColumns.Select(c => QuoteIdentifier(c) + "=@" + c));
-                    var sql = updateColumns.Length == 0 ? string.Empty : "UPDATE dbo." + QuoteIdentifier(spec.Table) + " SET " + assignments + " WHERE " + key + "=@Key;";
-                    if (sql.Length == 0) continue;
-                    await using var command = new SqlCommand(sql, destination, transaction);
-                    foreach (var column in updateColumns) command.Parameters.AddWithValue("@" + column, row[column] ?? DBNull.Value);
-                    command.Parameters.AddWithValue("@Key", row[spec.Key]);
-                    total += await command.ExecuteNonQueryAsync(cancellationToken);
+                    const string stagingTable = "#PrintCraftSyncRows";
+                    var createSql = "IF OBJECT_ID(N'tempdb..#PrintCraftSyncRows') IS NOT NULL DROP TABLE " + stagingTable + "; SELECT TOP (0) " + quotedColumns + " INTO " + stagingTable + " FROM dbo." + QuoteIdentifier(spec.Table) + ";";
+                    await using (var create = new SqlCommand(createSql, destination, transaction) { CommandTimeout = 120 })
+                        await create.ExecuteNonQueryAsync(cancellationToken);
+                    using (var stage = new SqlBulkCopy(destination, SqlBulkCopyOptions.KeepIdentity, transaction) { DestinationTableName = stagingTable, BatchSize = 1000, BulkCopyTimeout = 120 })
+                    {
+                        foreach (DataColumn column in rows.Columns) stage.ColumnMappings.Add(column.ColumnName, column.ColumnName);
+                        await stage.WriteToServerAsync(rows, cancellationToken);
+                    }
+                    var assignments = string.Join(",", updateColumns.Select(column => "target." + QuoteIdentifier(column) + "=source." + QuoteIdentifier(column)));
+                    var updateSql = "UPDATE target SET " + assignments + " FROM dbo." + QuoteIdentifier(spec.Table) + " AS target INNER JOIN " + stagingTable + " AS source ON target." + key + "=source." + key + ";";
+                    await using var update = new SqlCommand(updateSql, destination, transaction) { CommandTimeout = 120 };
+                    total += await update.ExecuteNonQueryAsync(cancellationToken);
                 }
                 await transaction.CommitAsync(cancellationToken);
             }
-            catch { await transaction.RollbackAsync(cancellationToken); throw; }
+            catch (Exception synchronizationException)
+            {
+                try
+                {
+                    if (transaction.Connection != null) await transaction.RollbackAsync(CancellationToken.None);
+                }
+                catch (Exception rollbackException)
+                {
+                    throw new AggregateException("Cloud table synchronization failed and transaction rollback also failed.", synchronizationException, rollbackException);
+                }
+                throw;
+            }
+        }
+        if (deleteMissingRows)
+        {
+            foreach (var spec in specs.Reverse())
+            {
+                if (!sourceRowsByTable.TryGetValue(spec.Table, out var sourceRows)) continue;
+                using var transaction = (SqlTransaction)await destination.BeginTransactionAsync(cancellationToken);
+                try
+                {
+                    total += await DeleteRowsMissingInSourceAsync(destination, transaction, spec.Table, spec.Key, sourceRows, cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                }
+                catch (Exception synchronizationException)
+                {
+                    try
+                    {
+                        if (transaction.Connection != null) await transaction.RollbackAsync(CancellationToken.None);
+                    }
+                    catch (Exception rollbackException)
+                    {
+                        throw new AggregateException("Cloud row deletion failed and transaction rollback also failed.", synchronizationException, rollbackException);
+                    }
+                    throw;
+                }
+            }
         }
         return total;
     }
 
+    private static async Task ReconcileUsernameConflictsAsync(SqlConnection destination, SqlTransaction transaction, string table, string key, DataTable missingRows, CancellationToken cancellationToken)
+    {
+        if ((table != "Users" && table != "StaffUsers") || !missingRows.Columns.Contains("Username")) return;
+
+        foreach (DataRow sourceRow in missingRows.Rows.Cast<DataRow>().ToArray())
+        {
+            var username = Convert.ToString(sourceRow["Username"], CultureInfo.InvariantCulture);
+            if (string.IsNullOrWhiteSpace(username)) continue;
+
+            object? conflictingKey;
+            var conflictSql = "SELECT TOP (1) " + QuoteIdentifier(key) + " FROM dbo." + QuoteIdentifier(table) + " WHERE [Username]=@Username AND " + QuoteIdentifier(key) + "<>@SourceKey;";
+            await using (var conflict = new SqlCommand(conflictSql, destination, transaction))
+            {
+                Add(conflict, "@Username", SqlDbType.NVarChar, username, 128);
+                conflict.Parameters.AddWithValue("@SourceKey", sourceRow[key]);
+                conflictingKey = await conflict.ExecuteScalarAsync(cancellationToken);
+            }
+            if (conflictingKey == null || conflictingKey == DBNull.Value) continue;
+
+            var temporaryUsername = "__pcsync_" + Guid.NewGuid().ToString("N");
+            var replacementRow = missingRows.Clone();
+            replacementRow.ImportRow(sourceRow);
+            replacementRow.Rows[0]["Username"] = temporaryUsername;
+            using (var bulk = new SqlBulkCopy(destination, SqlBulkCopyOptions.KeepIdentity | SqlBulkCopyOptions.CheckConstraints, transaction)
+            {
+                DestinationTableName = "dbo." + QuoteIdentifier(table),
+                BatchSize = 1,
+                BulkCopyTimeout = 120
+            })
+            {
+                foreach (DataColumn column in replacementRow.Columns)
+                    bulk.ColumnMappings.Add(column.ColumnName, column.ColumnName);
+                await bulk.WriteToServerAsync(replacementRow, cancellationToken);
+            }
+
+            await ReassignIdentityReferencesAsync(destination, transaction, table, key, conflictingKey, sourceRow[key], cancellationToken);
+
+            var deleteSql = "DELETE dbo." + QuoteIdentifier(table) + " WHERE " + QuoteIdentifier(key) + "=@ConflictingKey;";
+            await using (var delete = new SqlCommand(deleteSql, destination, transaction))
+            {
+                delete.Parameters.AddWithValue("@ConflictingKey", conflictingKey);
+                if (await delete.ExecuteNonQueryAsync(cancellationToken) != 1)
+                    throw new InvalidOperationException("A conflicting username row changed during cloud synchronization.");
+            }
+
+            var renameSql = "UPDATE dbo." + QuoteIdentifier(table) + " SET [Username]=@Username WHERE " + QuoteIdentifier(key) + "=@SourceKey;";
+            await using (var rename = new SqlCommand(renameSql, destination, transaction))
+            {
+                Add(rename, "@Username", SqlDbType.NVarChar, username, 128);
+                rename.Parameters.AddWithValue("@SourceKey", sourceRow[key]);
+                await rename.ExecuteNonQueryAsync(cancellationToken);
+            }
+            missingRows.Rows.Remove(sourceRow);
+        }
+    }
+
+    private static async Task ReassignIdentityReferencesAsync(SqlConnection destination, SqlTransaction transaction, string table, string key, object oldKey, object newKey, CancellationToken cancellationToken)
+    {
+        const string referenceSql = @"SELECT DISTINCT t.name,c.name
+FROM sys.tables t INNER JOIN sys.columns c ON c.object_id=t.object_id
+WHERE SCHEMA_NAME(t.schema_id)=N'dbo' AND c.name=@Key AND t.name<>@Table
+UNION
+SELECT DISTINCT parentTable.name,parentColumn.name
+FROM sys.foreign_key_columns fkc
+INNER JOIN sys.tables parentTable ON parentTable.object_id=fkc.parent_object_id
+INNER JOIN sys.columns parentColumn ON parentColumn.object_id=fkc.parent_object_id AND parentColumn.column_id=fkc.parent_column_id
+WHERE fkc.referenced_object_id=OBJECT_ID(@QualifiedTable)
+  AND fkc.referenced_column_id=(SELECT column_id FROM sys.columns WHERE object_id=OBJECT_ID(@QualifiedTable) AND name=@Key);";
+        var references = new List<(string Table, string Column)>();
+        await using (var command = new SqlCommand(referenceSql, destination, transaction))
+        {
+            Add(command, "@Key", SqlDbType.NVarChar, key, 128);
+            Add(command, "@Table", SqlDbType.NVarChar, table, 128);
+            Add(command, "@QualifiedTable", SqlDbType.NVarChar, "dbo." + table, 258);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                references.Add((reader.GetString(0), reader.GetString(1)));
+        }
+
+        foreach (var reference in references)
+        {
+            var sql = "UPDATE dbo." + QuoteIdentifier(reference.Table) + " SET " + QuoteIdentifier(reference.Column) + "=@NewKey WHERE " + QuoteIdentifier(reference.Column) + "=@OldKey;";
+            await using var update = new SqlCommand(sql, destination, transaction);
+            update.Parameters.AddWithValue("@NewKey", newKey);
+            update.Parameters.AddWithValue("@OldKey", oldKey);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    private static async Task<int> DeleteRowsMissingInSourceAsync(SqlConnection destination, SqlTransaction transaction, string table, string key, DataTable rows, CancellationToken cancellationToken)
+    {
+        const string stagingTable = "#PrintCraftSyncKeys";
+        var quotedKey = QuoteIdentifier(key);
+        var sourceKeyColumn = rows.Columns[key] ?? throw new InvalidOperationException("The source table is missing key column '" + key + "'.");
+        var createSql = "IF OBJECT_ID(N'tempdb..#PrintCraftSyncKeys') IS NOT NULL DROP TABLE " + stagingTable + "; SELECT TOP (0) " + quotedKey + " INTO " + stagingTable + " FROM dbo." + QuoteIdentifier(table) + ";";
+        await using (var create = new SqlCommand(createSql, destination, transaction)) await create.ExecuteNonQueryAsync(cancellationToken);
+        var keys = new DataTable();
+        keys.Columns.Add(key, sourceKeyColumn.DataType);
+        foreach (DataRow row in rows.Rows) keys.Rows.Add(row[key]);
+        if (keys.Rows.Count > 0)
+        {
+            using var bulk = new SqlBulkCopy(destination, SqlBulkCopyOptions.KeepIdentity, transaction) { DestinationTableName = stagingTable, BulkCopyTimeout = 120 };
+            bulk.ColumnMappings.Add(key, key);
+            await bulk.WriteToServerAsync(keys, cancellationToken);
+        }
+        var delete = "DELETE target FROM dbo." + QuoteIdentifier(table) + " AS target WHERE NOT EXISTS (SELECT 1 FROM " + stagingTable + " AS source WHERE source." + quotedKey + "=target." + quotedKey + ");";
+        await using var command = new SqlCommand(delete, destination, transaction);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private static async Task<List<string>> ReadSharedColumnsAsync(SqlConnection source, SqlConnection destination, string table, CancellationToken cancellationToken)
     {
-        const string sql = "SELECT c.name FROM sys.columns c INNER JOIN sys.tables t ON t.object_id=c.object_id WHERE t.name=@Table ORDER BY c.column_id;";
+        const string sql = "SELECT c.name FROM sys.columns c INNER JOIN sys.tables t ON t.object_id=c.object_id INNER JOIN sys.types ty ON ty.user_type_id=c.user_type_id WHERE t.name=@Table AND ty.name NOT IN(N'timestamp',N'rowversion') ORDER BY c.column_id;";
         async Task<HashSet<string>> Load(SqlConnection connection)
         {
             await using var command = new SqlCommand(sql, connection); Add(command, "@Table", SqlDbType.NVarChar, table, 128);
@@ -1266,7 +1569,73 @@ IF COL_LENGTH(N'dbo.AuditLogs',N'Outcome') IS NULL ALTER TABLE dbo.AuditLogs ADD
             await using var reader = await command.ExecuteReaderAsync(cancellationToken); while (await reader.ReadAsync(cancellationToken)) names.Add(reader.GetString(0)); return names;
         }
         var local = await Load(source); var cloud = await Load(destination);
+        var missing = local.Where(column => !cloud.Contains(column)).ToArray();
+        if (missing.Length > 0)
+            throw new InvalidOperationException("The destination table '" + table + "' is missing columns: " + string.Join(", ", missing) + ".");
         return local.Where(cloud.Contains).ToList();
+    }
+
+    private static async Task EnsureDestinationSchemaAsync(SqlConnection source, SqlConnection destination, string table, string key, CancellationToken cancellationToken)
+    {
+        const string metadataSql = @"SELECT c.name,ty.name,c.max_length,c.precision,c.scale,c.is_nullable,c.is_identity,c.is_computed,ic.seed_value,ic.increment_value
+FROM sys.columns c INNER JOIN sys.tables t ON t.object_id=c.object_id INNER JOIN sys.types ty ON ty.user_type_id=c.user_type_id
+LEFT JOIN sys.identity_columns ic ON ic.object_id=c.object_id AND ic.column_id=c.column_id
+WHERE t.name=@Table AND SCHEMA_NAME(t.schema_id)=N'dbo' ORDER BY c.column_id;";
+        var columns = new List<CloudColumnSchema>();
+        await using (var command = new SqlCommand(metadataSql, source))
+        {
+            Add(command, "@Table", SqlDbType.NVarChar, table, 128);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var name = reader.GetString(0);
+                var type = reader.GetString(1);
+                if (string.Equals(type, "timestamp", StringComparison.OrdinalIgnoreCase) || string.Equals(type, "rowversion", StringComparison.OrdinalIgnoreCase)) continue;
+                if (reader.GetBoolean(7)) throw new InvalidOperationException("Schema replication does not support computed column '" + table + "." + name + "'.");
+                columns.Add(new CloudColumnSchema(name, type, reader.GetInt16(2), reader.GetByte(3), reader.GetByte(4), reader.GetBoolean(5), reader.GetBoolean(6), reader.IsDBNull(8) ? 1m : Convert.ToDecimal(reader.GetValue(8), CultureInfo.InvariantCulture), reader.IsDBNull(9) ? 1m : Convert.ToDecimal(reader.GetValue(9), CultureInfo.InvariantCulture)));
+            }
+        }
+        if (columns.Count == 0 || !columns.Any(column => string.Equals(column.Name, key, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("The local allowlisted table '" + table + "' or key column '" + key + "' is missing.");
+
+        var destinationColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var command = new SqlCommand("SELECT c.name FROM sys.columns c INNER JOIN sys.tables t ON t.object_id=c.object_id WHERE t.name=@Table AND SCHEMA_NAME(t.schema_id)=N'dbo';", destination))
+        {
+            Add(command, "@Table", SqlDbType.NVarChar, table, 128);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) destinationColumns.Add(reader.GetString(0));
+        }
+
+        if (destinationColumns.Count == 0)
+        {
+            var definitions = columns.Select(column => QuoteIdentifier(column.Name) + " " + GetSqlTypeDeclaration(column) + (column.IsIdentity ? " IDENTITY(" + column.IdentitySeed.ToString(CultureInfo.InvariantCulture) + "," + column.IdentityIncrement.ToString(CultureInfo.InvariantCulture) + ")" : string.Empty) + (column.IsNullable ? " NULL" : " NOT NULL")).ToList();
+            definitions.Add("CONSTRAINT " + QuoteIdentifier("PK_PrintCraftCloud_" + table) + " PRIMARY KEY (" + QuoteIdentifier(key) + ")");
+            var create = "CREATE TABLE dbo." + QuoteIdentifier(table) + " (" + string.Join(",", definitions) + ");";
+            await using var command = new SqlCommand(create, destination);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            return;
+        }
+
+        if (!destinationColumns.Contains(key))
+            throw new InvalidOperationException("The destination table '" + table + "' is missing its key column '" + key + "'.");
+        foreach (var column in columns.Where(column => !destinationColumns.Contains(column.Name)))
+        {
+            if (column.IsIdentity) throw new InvalidOperationException("The destination table '" + table + "' is missing identity column '" + column.Name + "'.");
+            var alter = "ALTER TABLE dbo." + QuoteIdentifier(table) + " ADD " + QuoteIdentifier(column.Name) + " " + GetSqlTypeDeclaration(column) + " NULL;";
+            await using var command = new SqlCommand(alter, destination);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    private static string GetSqlTypeDeclaration(CloudColumnSchema column)
+    {
+        var type = column.TypeName.ToLowerInvariant();
+        if (type is "nvarchar" or "nchar") return type + "(" + (column.MaxLength == -1 ? "max" : (column.MaxLength / 2).ToString(CultureInfo.InvariantCulture)) + ")";
+        if (type is "varchar" or "char" or "varbinary" or "binary") return type + "(" + (column.MaxLength == -1 ? "max" : column.MaxLength.ToString(CultureInfo.InvariantCulture)) + ")";
+        if (type is "decimal" or "numeric") return type + "(" + column.Precision.ToString(CultureInfo.InvariantCulture) + "," + column.Scale.ToString(CultureInfo.InvariantCulture) + ")";
+        if (type is "datetime2" or "datetimeoffset" or "time") return type + "(" + column.Scale.ToString(CultureInfo.InvariantCulture) + ")";
+        if (type == "float") return type + "(" + column.Precision.ToString(CultureInfo.InvariantCulture) + ")";
+        return type;
     }
 
     private static async Task<HashSet<string>> ReadExistingKeysAsync(SqlConnection destination, SqlTransaction transaction, string table, string key, DataTable rows, CancellationToken cancellationToken)
@@ -1287,6 +1656,9 @@ IF COL_LENGTH(N'dbo.AuditLogs',N'Outcome') IS NULL ALTER TABLE dbo.AuditLogs ADD
     }
 }
 
+internal sealed record CloudColumnSchema(string Name, string TypeName, int MaxLength, byte Precision, byte Scale, bool IsNullable, bool IsIdentity, decimal IdentitySeed, decimal IdentityIncrement);
+internal sealed record CloudSyncPair(string Name, string LocalDatabase, string CloudDatabase, string ConfigurationKey, string LocalConnectionString, string? CloudConnectionString, (string Table, string Key)[] Tables);
+    public sealed class CloudSyncPairStatus { public string Pair { get; set; } = string.Empty; public string LocalDatabase { get; set; } = string.Empty; public string CloudDatabase { get; set; } = string.Empty; public string Health { get; set; } = string.Empty; public long? LocalRows { get; set; } public long? CloudRows { get; set; } public string? Diagnostic { get; set; } }
 public sealed class CredentialRequest { public string Username { get; set; } = string.Empty; public string FullName { get; set; } = string.Empty; public string EmailAddress { get; set; } = string.Empty; public string Role { get; set; } = string.Empty; public int? BranchId { get; set; } public string? Password { get; set; } public bool RequireTwoFactor { get; set; } }
 public sealed class ActiveRequest { public bool IsActive { get; set; } }
 public sealed class CredentialPasswordRequest { public string Password { get; set; } = string.Empty; }

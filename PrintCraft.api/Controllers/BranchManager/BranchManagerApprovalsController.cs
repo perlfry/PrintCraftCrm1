@@ -157,7 +157,8 @@ WHEN ISNULL((SELECT SUM(CASE WHEN ISNULL(InvoiceStatus,N'') NOT IN(N'Voided',N'R
         {
             int batchId;
             await using (var insertBatch = new SqlCommand(@"INSERT dbo.MaterialStockBatches(BranchId,MaterialId,BatchCode,SupplierReference,ReceivedDate,ExpiryDate,InitialQty,RemainingQty,UnitCost,CreatedBy,CreatedAt)
-OUTPUT INSERTED.BatchId SELECT @BranchId,@MaterialId,CONCAT(N'VOID-',@Ticket),N'Void restoration',SYSUTCDATETIME(),NULL,@Quantity,@Quantity,m.UnitCost,@Username,SYSUTCDATETIME() FROM dbo.Materials m WHERE m.MaterialId=@MaterialId AND m.BranchId=@BranchId;", connection, transaction))
+SELECT @BranchId,@MaterialId,CONCAT(N'VOID-',@Ticket),N'Void restoration',SYSUTCDATETIME(),NULL,@Quantity,@Quantity,m.UnitCost,@Username,SYSUTCDATETIME() FROM dbo.Materials m WHERE m.MaterialId=@MaterialId AND m.BranchId=@BranchId;
+SELECT CONVERT(int,SCOPE_IDENTITY());", connection, transaction))
             {
                 Add(insertBatch, "@BranchId", SqlDbType.Int, branchId); Add(insertBatch, "@MaterialId", SqlDbType.Int, materialId); Add(insertBatch, "@Ticket", SqlDbType.NVarChar, ticketNumber, 50); Add(insertBatch, "@Quantity", SqlDbType.Decimal, remaining); Add(insertBatch, "@Username", SqlDbType.NVarChar, username, 80);
                 var batchValue = await insertBatch.ExecuteScalarAsync(cancellationToken);

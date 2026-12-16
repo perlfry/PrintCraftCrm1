@@ -53,7 +53,7 @@ public sealed class AdminPromosDiscountsController : AdminControllerBase
             if (discountType == "Percentage") discountType = "Percent";
             var expiry = expiryDate.Date.AddDays(1).AddTicks(-1);
             var sql = request.Id == 0
-                ? "INSERT dbo.Promos(PromoCode,Description,RetentionReason,DiscountPercent,IsActive,CreatedAt,DiscountType,DiscountValue,MinOrderAmount,MinimumSpend,UsageLimit,StartDate,ExpiryDate,EligibleBranchId) OUTPUT INSERTED.PromoId VALUES(@Code,@Description,@Reason,@Percent,@Active,SYSUTCDATETIME(),@Type,@Value,@Minimum,@Minimum,@Limit,@Start,@End,@Branch)"
+                ? "INSERT dbo.Promos(PromoCode,Description,RetentionReason,DiscountPercent,IsActive,CreatedAt,DiscountType,DiscountValue,MinOrderAmount,MinimumSpend,UsageLimit,StartDate,ExpiryDate,EligibleBranchId) VALUES(@Code,@Description,@Reason,@Percent,@Active,SYSUTCDATETIME(),@Type,@Value,@Minimum,@Minimum,@Limit,@Start,@End,@Branch); SELECT CONVERT(int,SCOPE_IDENTITY());"
                 : "UPDATE dbo.Promos SET PromoCode=@Code,Description=@Description,RetentionReason=@Reason,DiscountPercent=CASE WHEN @Type=N'Percent' THEN @Value ELSE 0 END,DiscountType=@Type,DiscountValue=@Value,MinOrderAmount=@Minimum,MinimumSpend=@Minimum,UsageLimit=@Limit,StartDate=@Start,ExpiryDate=@End,EligibleBranchId=@Branch,IsActive=CASE WHEN @Active=1 AND @End>=CONVERT(date,GETDATE()) AND (@Limit IS NULL OR UsedCount<@Limit) THEN 1 ELSE 0 END WHERE PromoId=@Id; SELECT CASE WHEN @@ROWCOUNT=1 THEN @Id ELSE NULL END";
             await using var command = new SqlCommand(sql, actor.Connection, transaction);
             command.Parameters.AddWithValue("@Code", code.Trim().ToUpperInvariant());

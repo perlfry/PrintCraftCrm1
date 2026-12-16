@@ -47,8 +47,8 @@ WHERE MaterialId=@MaterialId AND BranchId=@BranchId AND IsActive=1;", connection
         int batchId;
         const string insertBatch = @"INSERT dbo.MaterialStockBatches
 (BranchId,MaterialId,BatchCode,SupplierReference,ReceivedDate,ExpiryDate,InitialQty,RemainingQty,UnitCost,CreatedBy,CreatedAt)
-OUTPUT INSERTED.BatchId
-VALUES(@BranchId,@MaterialId,@BatchCode,@SupplierReference,SYSUTCDATETIME(),@ExpiryDate,@Quantity,@Quantity,@UnitCost,@Username,SYSUTCDATETIME());";
+VALUES(@BranchId,@MaterialId,@BatchCode,@SupplierReference,SYSUTCDATETIME(),@ExpiryDate,@Quantity,@Quantity,@UnitCost,@Username,SYSUTCDATETIME());
+SELECT CONVERT(int,SCOPE_IDENTITY());";
         await using (var batch = new SqlCommand(insertBatch, connection, transaction))
         {
             Add(batch, "@BranchId", SqlDbType.Int, branchId);

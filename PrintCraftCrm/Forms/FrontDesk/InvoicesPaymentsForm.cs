@@ -12,9 +12,11 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using PrintCraftCrm.Data;
+using PrintCraftCrm.Services;
 using PrintCraftCrm.UI;
 
 namespace PrintCraftCrm.Forms.FrontDesk
@@ -542,13 +544,37 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 AddField(dialog, "Due Date *", dueDate, 28, 204); AddField(dialog, "Discount (PHP)", discount, 246, 204); AddField(dialog, "Status *", status, 464, 204); AddField(dialog, "Billing Notes", notes, 28, 280);
                 var archive = new Button { Text = "Archive invoice", Location = new Point(28, 458), Size = new Size(136, 38), BackColor = Color.White, ForeColor = ColorTranslator.FromHtml("#DC2626"), Font = new Font("Segoe UI", 9F, FontStyle.Bold), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand }; archive.FlatAppearance.BorderColor = ColorTranslator.FromHtml("#DC2626"); archive.FlatAppearance.BorderSize = 1;
                 archive.Click += delegate { if (MessageBox.Show(dialog, "Archive this invoice from the active register?", "Archive invoice", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) { if (MutateInvoice(invoice, true, dueDate.Value.Date, discount.Value, Convert.ToString(status.SelectedItem), notes.Text.Trim())) { dialog.DialogResult = DialogResult.OK; dialog.Close(); } } };
+                var followUp = ActionButton("Email payment reminder", false); followUp.Location = new Point(172, 458); followUp.Size = new Size(180, 38); followUp.Enabled = !invoice.IsArchived && invoice.BalanceRemaining > 0m;
+                followUp.Click += async delegate { await SendInvoiceReminderAsync(dialog, invoice); };
                 var cancel = new Button { Text = "Cancel", Location = new Point(472, 458), Size = new Size(96, 38), BackColor = Color.White, ForeColor = ColorTranslator.FromHtml("#64748B"), Font = new Font("Segoe UI", 9F, FontStyle.Bold), FlatStyle = FlatStyle.Flat, DialogResult = DialogResult.Cancel, Cursor = Cursors.Hand };
                 var save = new Button { Text = "Save changes", Location = new Point(580, 458), Size = new Size(112, 38), BackColor = Orange, ForeColor = Color.White, Font = new Font("Segoe UI", 9F, FontStyle.Bold), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
                 save.Click += delegate { if (MessageBox.Show(dialog, "Save changes to invoice " + invoice.ReceiptNumber + "?", "Confirm invoice changes", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return; if (MutateInvoice(invoice, false, dueDate.Value.Date, discount.Value, Convert.ToString(status.SelectedItem), notes.Text.Trim())) { MessageBox.Show(dialog, "Invoice changes were saved.", "Invoice updated", MessageBoxButtons.OK, MessageBoxIcon.Information); dialog.DialogResult = DialogResult.OK; dialog.Close(); } };
-                dialog.Controls.Add(archive); dialog.Controls.Add(cancel); dialog.Controls.Add(save); dialog.CancelButton = cancel;
+                dialog.Controls.Add(archive); dialog.Controls.Add(followUp); dialog.Controls.Add(cancel); dialog.Controls.Add(save); dialog.CancelButton = cancel;
                 SaaSThemeHelper.FrontDeskTheme.ApplyModalShell(dialog, "Invoice Details & Edit", "Review the invoice and update its billing details.");
                 dialog.ShowDialog(this);
             }
+        }
+
+        private async Task SendInvoiceReminderAsync(IWin32Window owner, InvoiceRecord invoice)
+        {
+            var repository = new FrontDeskRepository();
+            var recipient = repository.GetClientEmail(invoice.ClientId);
+            if (string.IsNullOrWhiteSpace(recipient))
+            {
+                MessageBox.Show(owner, "The selected client has no email address. Add one to the client profile before sending a reminder.", "Email unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var subject = "Payment reminder - " + invoice.ReceiptNumber;
+            var details = "This is a friendly reminder that invoice " + invoice.ReceiptNumber + " for print order " + invoice.TicketNumber + " has an outstanding balance of " + Php(invoice.BalanceRemaining) + ". The due date is " + invoice.DueDate.ToString("dd MMM yyyy", CultureInfo.CurrentCulture) + ". Please contact our team if you have already made this payment.";
+            if (MessageBox.Show(owner, "Send this payment reminder to " + recipient + "?", "Confirm customer email", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            try
+            {
+                var result = await new EmailNotificationService(repository).SendFollowUpEmailAsync(invoice.ClientId, invoice.ClientName, repository.GetBranchNameForStaff(staffUserId), invoice.ReceiptNumber, recipient, subject, details, GetUserValue("Username"));
+                var resultText = result.Delivered ? "Sent via Gmail" : "Offline Queued";
+                if (!result.Delivered && !string.IsNullOrWhiteSpace(result.Diagnostic)) resultText += Environment.NewLine + result.Diagnostic;
+                MessageBox.Show(owner, resultText, "Payment reminder", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception exception) { ShowApiError("The payment reminder could not be sent or logged.", exception, owner); }
         }
 
         private bool MutateInvoice(InvoiceRecord invoice, bool archived, DateTime? dueDate = null, decimal? discount = null, string status = null, string notes = null)

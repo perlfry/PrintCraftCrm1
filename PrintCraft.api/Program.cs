@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using PrintCraft.api.Services;
 using PrintCraft.domain.entities;
 using PrintCraft.infrastructure.data;
 
@@ -19,6 +20,7 @@ builder.Services.AddDbContext<TenantCrmDbContext>((services, options) =>
 });
 
 builder.Services.AddControllers();
+builder.Services.AddHostedService<CloudReplicationWorker>();
 builder.Services.AddOpenApi();
 
 var app = builder.Build();

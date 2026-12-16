@@ -124,7 +124,8 @@ FROM dbo.PrintOrders AS o WHERE o.BranchId=@BranchId ORDER BY o.CreatedAt DESC;"
                     return Conflict(new FeedbackApiError { Error = "An open case with this client, order, type, and subject already exists." });
 
                 const string insert = @"INSERT dbo.FeedbackComplaints (TicketNumber,ClientId,PrintOrderId,BranchId,Type,Subject,Message,ResolutionStatus,CreatedAt)
-OUTPUT INSERTED.FeedbackId VALUES (@Ticket,@Client,@Order,COALESCE((SELECT TOP (1) BranchId FROM dbo.PrintOrders WHERE PrintOrderId=@Order),(SELECT TOP (1) BranchId FROM dbo.Branches WHERE BranchCode=N'MAIN')),@Type,@Subject,@Message,@Status,SYSUTCDATETIME());";
+VALUES (@Ticket,@Client,@Order,COALESCE((SELECT TOP (1) BranchId FROM dbo.PrintOrders WHERE PrintOrderId=@Order),(SELECT TOP (1) BranchId FROM dbo.Branches WHERE BranchCode=N'MAIN')),@Type,@Subject,@Message,@Status,SYSUTCDATETIME());
+SELECT CONVERT(int,SCOPE_IDENTITY());";
                 int feedbackId;
                 await using (var command = new SqlCommand(insert, connection, (SqlTransaction)transaction))
                 {
@@ -342,8 +343,22 @@ FROM dbo.FeedbackComplaints AS f INNER JOIN dbo.Clients AS c ON c.ClientId=f.Cli
     {
         if (!Regex.IsMatch(recipient.Trim(), @"^[^\s@]+@[^\s@]+\.[^\s@]+$")) throw new InvalidOperationException("The customer email address is invalid.");
         if (subject.Trim().Length > 200 || message.Trim().Length > 1000) throw new InvalidOperationException("The email subject or message exceeds the supported length.");
-        var delivered = await TrySendEmailAsync(recipient.Trim(), subject.Trim(), message.Trim(), cancellationToken);
-        var status = delivered ? "Sent" : "Logged (Offline/Demo)";
+        string clientName;
+        string branchName;
+        const string contextSql = @"SELECT LTRIM(RTRIM(CONCAT(c.FirstName,N' ',NULLIF(c.MiddleName,N''),N' ',c.LastName))),b.BranchName
+FROM dbo.PrintOrders o INNER JOIN dbo.Clients c ON c.ClientId=o.ClientId INNER JOIN dbo.Branches b ON b.BranchId=o.BranchId
+WHERE o.PrintOrderId=@OrderId AND o.ClientId=@ClientId;";
+        await using (var contextCommand = new SqlCommand(contextSql, connection))
+        {
+            contextCommand.Parameters.Add("@OrderId", SqlDbType.Int).Value = orderId;
+            contextCommand.Parameters.Add("@ClientId", SqlDbType.Int).Value = clientId;
+            await using var reader = await contextCommand.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("The linked order or client is no longer available for email delivery.");
+            clientName = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+            branchName = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+        }
+        var delivered = await new CustomerEmailSender(configuration).SendAsync(recipient.Trim(), subject.Trim(), clientName, branchName, ticket, message.Trim(), cancellationToken);
+        var status = delivered ? "Sent via Gmail" : "Offline Queued";
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         try
         {
@@ -353,7 +368,7 @@ SELECT @ClientId,@Ticket,@Ticket,@ClientName,N'Email',@Email,@Subject,@Message,@
             {
                 command.Parameters.Add("@ClientId", SqlDbType.Int).Value = clientId;
                 command.Parameters.Add("@Ticket", SqlDbType.NVarChar, 50).Value = ticket;
-                command.Parameters.Add("@ClientName", SqlDbType.NVarChar, 250).Value = actor.DisplayName;
+                command.Parameters.Add("@ClientName", SqlDbType.NVarChar, 250).Value = clientName;
                 command.Parameters.Add("@Email", SqlDbType.NVarChar, 254).Value = recipient.Trim();
                 command.Parameters.Add("@Subject", SqlDbType.NVarChar, 200).Value = subject.Trim();
                 command.Parameters.Add("@Message", SqlDbType.NVarChar, 1000).Value = message.Trim();
@@ -370,35 +385,6 @@ SELECT @ClientId,@Ticket,@Ticket,@ClientName,N'Email',@Email,@Subject,@Message,@
             throw;
         }
         return new EmailMutationResponse { Delivered = delivered, DeliveryStatus = status, RecipientEmail = recipient.Trim() };
-    }
-
-    private async Task<bool> TrySendEmailAsync(string recipient, string subject, string message, CancellationToken cancellationToken)
-    {
-        var host = configuration["SmtpHost"] ?? "smtp.gmail.com";
-        var portValue = configuration["SmtpPort"] ?? "587";
-        if (!int.TryParse(portValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out var port) || port < 1 || port > 65535)
-            throw new InvalidOperationException("SmtpPort must be a valid TCP port number.");
-        var user = configuration["SmtpUser"] ?? string.Empty;
-        var password = configuration["SmtpPass"] ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(user) || string.IsNullOrWhiteSpace(password)) return false;
-        try
-        {
-            using var mail = new MailMessage(new MailAddress(user.Trim()), new MailAddress(recipient));
-            mail.Subject = subject;
-            mail.Body = message;
-            using var client = new SmtpClient(host, port) { EnableSsl = true, DeliveryMethod = SmtpDeliveryMethod.Network, UseDefaultCredentials = false, Credentials = new NetworkCredential(user, password) };
-            cancellationToken.ThrowIfCancellationRequested();
-            await client.SendMailAsync(mail);
-            return true;
-        }
-        catch (SmtpException)
-        {
-            return false;
-        }
-        catch (FormatException exception)
-        {
-            throw new InvalidOperationException("The SMTP sender address is invalid.", exception);
-        }
     }
 
     private async Task<SqlConnection> OpenTenantConnectionAsync(CancellationToken cancellationToken)

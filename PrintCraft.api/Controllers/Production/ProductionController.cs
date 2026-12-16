@@ -218,9 +218,9 @@ ProductionStatus=@Status,Status=@Status,UpdatedAt=GETDATE() WHERE PrintOrderId=@
             var actor = await ReadProductionStaffAsync(connection, null, request.StaffUserId, cancellationToken);
             if (actor == null) return ApiError(StatusCodes.Status403Forbidden, "An active Production staff account is required to send customer notifications.");
             var branchId = await ReadBranchIdAsync(connection, null, request.StaffUserId, cancellationToken);
-            int clientId; string ticketNumber, clientName;
-            const string orderSql = @"SELECT o.ClientId,o.TicketNumber,LTRIM(RTRIM(CONCAT(c.FirstName,N' ',NULLIF(c.MiddleName,N''),N' ',c.LastName)))
-FROM dbo.PrintOrders AS o INNER JOIN dbo.Clients AS c ON c.ClientId=o.ClientId
+            int clientId; string ticketNumber, clientName, branchName;
+            const string orderSql = @"SELECT o.ClientId,o.TicketNumber,LTRIM(RTRIM(CONCAT(c.FirstName,N' ',NULLIF(c.MiddleName,N''),N' ',c.LastName))),b.BranchName
+FROM dbo.PrintOrders AS o INNER JOIN dbo.Clients AS c ON c.ClientId=o.ClientId INNER JOIN dbo.Branches AS b ON b.BranchId=o.BranchId
 WHERE o.PrintOrderId=@Id AND o.BranchId=@BranchId AND ISNULL(o.IsArchived,0)=0;";
             await using (var command = new SqlCommand(orderSql, connection))
             {
@@ -228,10 +228,10 @@ WHERE o.PrintOrderId=@Id AND o.BranchId=@BranchId AND ISNULL(o.IsArchived,0)=0;"
                 command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 if (!await reader.ReadAsync(cancellationToken)) return ApiError(StatusCodes.Status404NotFound, "The selected production ticket is no longer available.");
-                clientId = IntValue(reader, 0); ticketNumber = Text(reader, 1); clientName = Text(reader, 2);
+                clientId = IntValue(reader, 0); ticketNumber = Text(reader, 1); clientName = Text(reader, 2); branchName = Text(reader, 3);
             }
-            var delivered = await TrySendEmailAsync(request.RecipientEmail.Trim(), request.Subject.Trim(), request.Message.Trim(), cancellationToken);
-            var deliveryStatus = delivered ? "Sent" : "Logged (Offline/Demo)";
+            var delivered = await new CustomerEmailSender(configuration).SendAsync(request.RecipientEmail.Trim(), request.Subject.Trim(), clientName, branchName, ticketNumber, request.Message.Trim(), cancellationToken);
+            var deliveryStatus = delivered ? "Sent via Gmail" : "Offline Queued";
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
             if (request.RecordInLog)
             {
@@ -250,7 +250,7 @@ VALUES(@ClientId,@Ticket,@Ticket,@ClientName,N'Email',@Email,@Subject,@Message,@
             }
             await InsertAuditAsync(connection, transaction, actor, "Customer Email", "Ticket=" + ticketNumber + "; recipient=" + request.RecipientEmail.Trim() + "; delivery=" + deliveryStatus + "; customer log=" + (request.RecordInLog ? "recorded" : "not requested"), cancellationToken, "Customer Notifications");
             await transaction.CommitAsync(cancellationToken);
-            return Ok(new { delivered, deliveryStatus, message = delivered ? "The customer email was sent successfully." : "SMTP delivery is unavailable. The email was recorded as Logged (Offline/Demo)." });
+            return Ok(new { delivered, deliveryStatus, message = delivered ? "The customer email was sent successfully." : "Gmail SMTP is unavailable. The delivery status was recorded as Offline Queued." });
         }
         catch (Exception exception) { return ApiError(StatusCodes.Status500InternalServerError, "The customer email could not be processed. " + exception.Message); }
     }
@@ -324,25 +324,6 @@ WHERE e.BranchId=@BranchId OR e.BranchId IS NULL GROUP BY e.EquipmentId,e.Branch
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) equipment.Add(new ProductionEquipmentDto { EquipmentId = IntValue(reader, 0), MachineName = Text(reader, 1), MachineType = Text(reader, 2), Status = Text(reader, 3), DowntimeReason = Text(reader, 4), ActiveJobs = IntValue(reader, 5), CompletedToday = IntValue(reader, 6), CompletedThisWeek = IntValue(reader, 7), RecordedMaterials = Text(reader, 8), CanUpdateStatus = !reader.IsDBNull(9) && reader.GetBoolean(9) });
         return equipment;
-    }
-
-    private async Task<bool> TrySendEmailAsync(string recipientEmail, string subject, string message, CancellationToken cancellationToken)
-    {
-        var smtpUser = configuration["SmtpUser"]; var smtpPassword = configuration["SmtpPass"];
-        if (string.IsNullOrWhiteSpace(smtpUser) || string.IsNullOrWhiteSpace(smtpPassword)) return false;
-        var host = configuration["SmtpHost"];
-        if (string.IsNullOrWhiteSpace(host)) host = "smtp.gmail.com";
-        if (!int.TryParse(configuration["SmtpPort"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var port)) port = 587;
-        if (port < 1 || port > 65535) throw new InvalidOperationException("SmtpPort must be a valid TCP port number.");
-        try
-        {
-            using var mail = new MailMessage(new MailAddress(smtpUser.Trim()), new MailAddress(recipientEmail)) { Subject = subject, Body = message, IsBodyHtml = false };
-            using var client = new SmtpClient(host, port) { EnableSsl = true, DeliveryMethod = SmtpDeliveryMethod.Network, UseDefaultCredentials = false, Credentials = new NetworkCredential(smtpUser, smtpPassword) };
-            cancellationToken.ThrowIfCancellationRequested();
-            await client.SendMailAsync(mail, cancellationToken);
-            return true;
-        }
-        catch (SmtpException) { return false; }
     }
 
     private static async Task InsertAuditAsync(SqlConnection connection, SqlTransaction transaction, StaffActor actor, string action, string details, CancellationToken cancellationToken, string module = "Production")

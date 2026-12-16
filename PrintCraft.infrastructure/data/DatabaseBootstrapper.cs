@@ -83,6 +83,7 @@ public static class DatabaseBootstrapper
         using (var connection = new SqlConnection(masterConnectionString))
         {
             connection.Open();
+            EnsurePendingCloudSyncTable(connection);
             ExecuteStatements(connection, null, MasterSchema);
             SeedRouting(connection);
         }
@@ -104,6 +105,7 @@ public static class DatabaseBootstrapper
         using (var connection = new SqlConnection(tenantConnectionString))
         {
             connection.Open();
+            EnsurePendingCloudSyncTable(connection);
             ExecuteStatements(connection, null, TenantSchema);
             ExecuteStatements(connection, null, new[]
             {
@@ -179,6 +181,13 @@ public static class DatabaseBootstrapper
         Execute(connection, null, "IF NOT EXISTS (SELECT 1 FROM dbo.CompanyDatabases WHERE CompanyDatabaseId=1) BEGIN SET IDENTITY_INSERT dbo.CompanyDatabases ON; INSERT dbo.CompanyDatabases (CompanyDatabaseId,CompanyId,ServerName,DatabaseName,CredentialKey,IsActive) VALUES (1,1,N'(localdb)\\MSSQLLocalDB',N'tenantA_local',N'LocalTenantA',1); SET IDENTITY_INSERT dbo.CompanyDatabases OFF; END; UPDATE dbo.CompanyDatabases SET CompanyId=1,ServerName=N'(localdb)\\MSSQLLocalDB',DatabaseName=N'tenantA_local',CredentialKey=N'LocalTenantA',IsActive=1 WHERE CompanyDatabaseId=1;", Array.Empty<SqlParameter>());
         SeedAdditionalTenantRouting(connection, 2, "TENANTB", "Tenant B", "tenantB_local", "DEV002");
         SeedAdditionalTenantRouting(connection, 3, "TENANTC", "Tenant C", "tenantC_local", "DEV003");
+    }
+
+    private static void EnsurePendingCloudSyncTable(SqlConnection connection)
+    {
+        const string sql = "IF OBJECT_ID(N'dbo.PendingCloudSync',N'U') IS NULL CREATE TABLE dbo.PendingCloudSync (EventId BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_PendingCloudSync PRIMARY KEY,TableName SYSNAME NOT NULL,Operation VARCHAR(10) NOT NULL,KeyColumn SYSNAME NOT NULL,KeyValue NVARCHAR(450) NOT NULL,CreatedAt DATETIME2 NOT NULL CONSTRAINT DF_PendingCloudSync_CreatedAt DEFAULT SYSUTCDATETIME());";
+        using var command = new SqlCommand(sql, connection);
+        command.ExecuteNonQuery();
     }
 
     private static void SeedAdditionalTenantRouting(SqlConnection connection, int companyId, string companyCode, string companyName, string databaseName, string deviceCode)
@@ -320,7 +329,7 @@ public static class DatabaseBootstrapper
                     var paymentStatus = index % 8 == 0 ? "Partial" : index % 13 == 0 ? "Unpaid" : "Paid";
                     var materialIndex = index % materialIds.Count;
                     var materialId = materialIds[materialIndex];
-                    var orderId = ScalarInt(connection, transaction, "INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt) OUTPUT INSERTED.PrintOrderId VALUES (@Ticket,@Client,@Material,@Category,@Specifications,@Width,@Height,@Quantity,@Notes,@Status,@Subtotal,@Discount,@Total,@PaymentStatus,@Due,@Created);", new SqlParameter("@Ticket", "PC-2026-" + index.ToString("D4")), new SqlParameter("@Client", clientIds[(index - 1) % clientIds.Count]), new SqlParameter("@Material", materialId), new SqlParameter("@Category", category), new SqlParameter("@Specifications", width.ToString("0.##") + " x " + height.ToString("0.##") + " inch custom " + category.ToLowerInvariant() + " print"), new SqlParameter("@Width", width), new SqlParameter("@Height", height), new SqlParameter("@Quantity", quantity), new SqlParameter("@Notes", "Customer artwork approved; production batch " + index.ToString("D3") + "."), new SqlParameter("@Status", status), new SqlParameter("@Subtotal", subtotal), new SqlParameter("@Discount", discount), new SqlParameter("@Total", total), new SqlParameter("@PaymentStatus", paymentStatus), new SqlParameter("@Due", DateTime.UtcNow.AddDays(7 + index % 14)), new SqlParameter("@Created", DateTime.UtcNow.AddDays(-(index % 90))));
+                    var orderId = ScalarInt(connection, transaction, "INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt) VALUES (@Ticket,@Client,@Material,@Category,@Specifications,@Width,@Height,@Quantity,@Notes,@Status,@Subtotal,@Discount,@Total,@PaymentStatus,@Due,@Created); SELECT CONVERT(int,SCOPE_IDENTITY());", new SqlParameter("@Ticket", "PC-2026-" + index.ToString("D4")), new SqlParameter("@Client", clientIds[(index - 1) % clientIds.Count]), new SqlParameter("@Material", materialId), new SqlParameter("@Category", category), new SqlParameter("@Specifications", width.ToString("0.##") + " x " + height.ToString("0.##") + " inch custom " + category.ToLowerInvariant() + " print"), new SqlParameter("@Width", width), new SqlParameter("@Height", height), new SqlParameter("@Quantity", quantity), new SqlParameter("@Notes", "Customer artwork approved; production batch " + index.ToString("D3") + "."), new SqlParameter("@Status", status), new SqlParameter("@Subtotal", subtotal), new SqlParameter("@Discount", discount), new SqlParameter("@Total", total), new SqlParameter("@PaymentStatus", paymentStatus), new SqlParameter("@Due", DateTime.UtcNow.AddDays(7 + index % 14)), new SqlParameter("@Created", DateTime.UtcNow.AddDays(-(index % 90))));
                     var amountPaid = paymentStatus == "Paid" ? total : paymentStatus == "Partial" ? Math.Round(total / 2m, 2) : 0m;
                     var promoId = discount > 0 && promos.Count > 0 ? promos[index % promos.Count] : (int?)null;
                     var method = new[] { "Cash", "GCash", "BankTransfer", "B2BCredit" }[random.Next(4)];

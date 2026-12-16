@@ -37,6 +37,14 @@ namespace PrintCraftCrm.Forms.BranchManager
         private bool autoRefreshErrorInCurrentRefresh;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
 
+        public static event EventHandler PerformanceDataChanged;
+
+        public static void NotifyPerformanceDataChanged()
+        {
+            var handler = PerformanceDataChanged;
+            if (handler != null) handler(null, EventArgs.Empty);
+        }
+
         protected BranchManagerPageForm(DataRow user, LoginForm loginForm, string title)
         {
             if (user == null) throw new ArgumentNullException("user");

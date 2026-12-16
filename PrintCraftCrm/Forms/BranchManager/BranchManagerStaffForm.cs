@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Data;
 using System.Drawing;
 using System.Globalization;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace PrintCraftCrm.Forms.BranchManager
@@ -31,12 +32,27 @@ namespace PrintCraftCrm.Forms.BranchManager
         private int selectedId;
         private string activeRoleTab = "All Staff";
         private readonly List<Button> roleTabs = new List<Button>();
+        private System.Windows.Forms.Timer performanceRefreshTimer;
+        private bool performanceRefreshInProgress;
+        private bool performanceRefreshPending;
+        private bool performanceRefreshErrorDisplayed;
+        private bool applyingStaffRows;
 
         public BranchManagerStaffForm(DataRow user, LoginForm loginForm) : base(user, loginForm, "Staff & Performance")
         {
             BuildPage();
             LoadStaff();
-            StartAutoRefresh(LoadStaff, "Branch staff could not be refreshed.");
+            BranchManagerPageForm.PerformanceDataChanged += HandlePerformanceDataChanged;
+            performanceRefreshTimer = new System.Windows.Forms.Timer { Interval = 5000 };
+            performanceRefreshTimer.Tick += async delegate { await RefreshStaffAsync(); };
+            VisibleChanged += delegate { if (Visible) performanceRefreshTimer.Start(); else performanceRefreshTimer.Stop(); };
+            Shown += delegate { performanceRefreshTimer.Start(); };
+            FormClosed += delegate
+            {
+                BranchManagerPageForm.PerformanceDataChanged -= HandlePerformanceDataChanged;
+                performanceRefreshTimer.Stop();
+                performanceRefreshTimer.Dispose();
+            };
         }
 
         protected override void BuildPage()
@@ -96,7 +112,7 @@ namespace PrintCraftCrm.Forms.BranchManager
             staffGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Actions", HeaderText = "ACTIONS", FillWeight = 116, MinimumWidth = 116, SortMode = DataGridViewColumnSortMode.NotSortable });
             staffGrid.CellFormatting += FormatStaffCells;
             staffGrid.CellPainting += PaintStaffCells;
-            staffGrid.SelectionChanged += delegate { ShowSelected(); };
+            staffGrid.SelectionChanged += delegate { if (!applyingStaffRows) ShowSelected(); };
             staffGrid.CellMouseClick += StaffCellClick;
             roster.Controls.Add(staffGrid, 0, 3);
             body.Controls.Add(Card(roster, Padding.Empty), 0, 0);
@@ -334,19 +350,68 @@ namespace PrintCraftCrm.Forms.BranchManager
             if (staffGrid == null || fromDateFilter == null || toDateFilter == null || statusFilter == null) return;
             try
             {
-                var status = Convert.ToString(statusFilter.SelectedItem) ?? "All statuses";
-                var path = "api/branchmanager/staff?search=" + Uri.EscapeDataString(search == null ? string.Empty : search.Text.Trim()) +
-                    "&fromDate=" + Uri.EscapeDataString(fromDateFilter.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) +
-                    "&toDate=" + Uri.EscapeDataString(toDateFilter.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) + "&status=" + Uri.EscapeDataString(status);
-                var rows = ApiGet<List<BranchStaffDto>>(path) ?? new List<BranchStaffDto>();
-                var filtered = new List<BranchStaffDto>();
-                foreach (var row in rows)
+                ApplyStaffRows(ApiGet<List<BranchStaffDto>>(BuildStaffPath()) ?? new List<BranchStaffDto>(), true);
+            }
+            catch (Exception exception) { ShowPageError("Branch staff could not be loaded.", exception); }
+        }
+
+        private string BuildStaffPath()
+        {
+            var status = Convert.ToString(statusFilter.SelectedItem) ?? "All statuses";
+            return "api/branchmanager/staff?search=" + Uri.EscapeDataString(search == null ? string.Empty : search.Text.Trim()) +
+                "&fromDate=" + Uri.EscapeDataString(fromDateFilter.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) +
+                "&toDate=" + Uri.EscapeDataString(toDateFilter.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) + "&status=" + Uri.EscapeDataString(status);
+        }
+
+        private async Task RefreshStaffAsync()
+        {
+            if (!Visible || IsDisposed || staffGrid == null) return;
+            if (performanceRefreshInProgress)
+            {
+                performanceRefreshPending = true;
+                return;
+            }
+            performanceRefreshInProgress = true;
+            try
+            {
+                var path = BuildStaffPath();
+                var rows = await Task.Run(() => ApiGet<List<BranchStaffDto>>(path) ?? new List<BranchStaffDto>());
+                if (!IsDisposed && Visible)
                 {
-                    var role = row.RoleName ?? string.Empty;
-                    if (activeRoleTab == "Front Desk" && role != "Front Desk" && role != "FrontDesk") continue;
-                    if (activeRoleTab == "Production" && role != "Production") continue;
-                    filtered.Add(row);
+                    ApplyStaffRows(rows, false);
+                    performanceRefreshErrorDisplayed = false;
                 }
+            }
+            catch (Exception exception)
+            {
+                if (!performanceRefreshErrorDisplayed && !IsDisposed && Visible)
+                {
+                    ShowPageError("Branch staff could not be refreshed.", exception);
+                    performanceRefreshErrorDisplayed = true;
+                }
+            }
+            finally
+            {
+                performanceRefreshInProgress = false;
+                var refreshAgain = performanceRefreshPending && Visible && !IsDisposed;
+                performanceRefreshPending = false;
+                if (refreshAgain) await RefreshStaffAsync();
+            }
+        }
+
+        private void ApplyStaffRows(List<BranchStaffDto> rows, bool refreshShiftNote)
+        {
+            var filtered = new List<BranchStaffDto>();
+            foreach (var row in rows)
+            {
+                var role = row.RoleName ?? string.Empty;
+                if (activeRoleTab == "Front Desk" && role != "Front Desk" && role != "FrontDesk") continue;
+                if (activeRoleTab == "Production" && role != "Production") continue;
+                filtered.Add(row);
+            }
+            applyingStaffRows = true;
+            try
+            {
                 staffGrid.DataSource = filtered;
                 rosterSubtitle.Text = filtered.Count.ToString("N0", CultureInfo.CurrentCulture) + " staff members · " + fromDateFilter.Value.ToString("dd MMM yyyy", CultureInfo.CurrentCulture) + " – " + toDateFilter.Value.ToString("dd MMM yyyy", CultureInfo.CurrentCulture);
                 if (filtered.Count > 0)
@@ -356,11 +421,22 @@ namespace PrintCraftCrm.Forms.BranchManager
                     foreach (DataGridViewCell cell in staffGrid.Rows[selectedIndex].Cells)
                         if (cell.Visible) { staffGrid.CurrentCell = cell; break; }
                     staffGrid.Rows[selectedIndex].Selected = true;
-                    ShowSelected();
+                    ShowSelected(refreshShiftNote);
                 }
                 else ClearDetails();
             }
-            catch (Exception exception) { ShowPageError("Branch staff could not be loaded.", exception); }
+            finally { applyingStaffRows = false; }
+        }
+
+        private async void HandlePerformanceDataChanged(object sender, EventArgs e)
+        {
+            if (IsDisposed || !Visible) return;
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(delegate { HandlePerformanceDataChanged(sender, e); }));
+                return;
+            }
+            await RefreshStaffAsync();
         }
 
         private BranchStaffDto SelectedStaff()
@@ -368,7 +444,7 @@ namespace PrintCraftCrm.Forms.BranchManager
             return staffGrid.CurrentRow == null ? null : staffGrid.CurrentRow.DataBoundItem as BranchStaffDto;
         }
 
-        private void ShowSelected()
+        private void ShowSelected(bool refreshShiftNote = true)
         {
             var staff = SelectedStaff();
             if (staff == null) { ClearDetails(); return; }
@@ -386,6 +462,7 @@ namespace PrintCraftCrm.Forms.BranchManager
             averageValue.Text = staff.CompletedJobs > 0 ? Duration((double)staff.AverageTurnaroundMinutes) : "—";
             fastestValue.Text = staff.CompletedJobs > 0 ? Duration(staff.FastestTurnaroundMinutes) : "—";
             reworkValue.Text = staff.OrdersHandled > 0 ? staff.ReworkRate.ToString("N1", CultureInfo.CurrentCulture) + "%" : "—";
+            if (!refreshShiftNote) return;
             try
             {
                 var note = ApiGet<BranchShiftNoteDto>("api/branchmanager/staff/" + selectedId.ToString(CultureInfo.InvariantCulture) + "/shift-note");

@@ -216,8 +216,9 @@ public sealed class PrintOrdersController : ControllerBase
 
             const string subject = "Your PrintCraft order is ready for pickup";
             var message = "Your print order " + order.TicketNumber + " is ready for pickup. Please contact the front desk to arrange collection.";
-            var delivered = await TrySendEmailAsync(email, subject, message, cancellationToken);
-            var deliveryStatus = delivered ? "Sent" : "Logged (Offline/Demo)";
+            var branchName = await ReadBranchNameAsync(connection, order.BranchId, cancellationToken);
+            var delivered = await new CustomerEmailSender(configuration).SendAsync(email, subject, order.ClientName, branchName, order.TicketNumber, message, cancellationToken);
+            var deliveryStatus = delivered ? "Sent via Gmail" : "Offline Queued";
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken);
             await using (var command = new SqlCommand("INSERT dbo.CustomerNotifications (ClientId,ReferenceCode,TicketNumber,ClientName,Channel,RecipientEmail,Subject,Message,DeliveryStatus,SentBy,SentAt) SELECT o.ClientId,o.TicketNumber,o.TicketNumber,LTRIM(RTRIM(CONCAT(c.FirstName,' ',NULLIF(c.MiddleName,''),' ',c.LastName))),N'Email',@Email,@Subject,@Message,@DeliveryStatus,@SentBy,SYSUTCDATETIME() FROM dbo.PrintOrders AS o INNER JOIN dbo.Clients AS c ON c.ClientId=o.ClientId WHERE o.PrintOrderId=@PrintOrderId AND o.BranchId=@BranchId AND o.Status NOT LIKE N'Archived|%';", connection, transaction))
             {
@@ -232,7 +233,7 @@ public sealed class PrintOrdersController : ControllerBase
             }
             await InsertAuditAsync(connection, transaction, actor, "Customer Email", "Ticket=" + order.TicketNumber + "; recipient=" + email.Trim() + "; delivery=" + deliveryStatus, cancellationToken, "Customer Notifications");
             await transaction.CommitAsync(cancellationToken);
-            return Ok(new { delivered, deliveryStatus, message = delivered ? "The customer email was sent successfully." : "SMTP delivery is unavailable. The email was recorded as Logged (Offline/Demo)." });
+            return Ok(new { delivered, deliveryStatus, message = delivered ? "The customer email was sent successfully." : "Gmail SMTP is unavailable. The delivery status was recorded as Offline Queued." });
         }
         catch (Exception exception)
         {
@@ -301,17 +302,19 @@ public sealed class PrintOrdersController : ControllerBase
             var ticketNumber = "PC-" + DateTime.Now.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
             var usage = MaterialStockLedger.CalculateUsage(material.UnitOfMeasure, request.Width, request.Height, request.Quantity);
             await MaterialStockLedger.EnsureAvailableAsync(connection, transaction, branchId, material.MaterialId, usage, cancellationToken);
-            await using (var command = new SqlCommand("INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt,CreatedByStaffUserId,BranchId,ProductionStatus) OUTPUT INSERTED.PrintOrderId VALUES (@TicketNumber,@ClientId,@MaterialId,@Category,@Specifications,@Width,@Height,@Quantity,@ArtworkNotes,@Status,@Subtotal,@Discount,@Total,N'Unpaid',@DueDate,SYSUTCDATETIME(),@CreatedByStaffUserId,@BranchId,N'Queued');", connection, transaction))
+            int newId;
+            await using (var command = new SqlCommand("INSERT dbo.PrintOrders (TicketNumber,ClientId,MaterialId,ProductCategory,Specifications,WidthInches,HeightInches,Quantity,ArtworkNotes,Status,Subtotal,DiscountAmount,TotalAmount,PaymentStatus,DueDate,CreatedAt,CreatedByStaffUserId,BranchId,ProductionStatus) VALUES (@TicketNumber,@ClientId,@MaterialId,@Category,@Specifications,@Width,@Height,@Quantity,@ArtworkNotes,@Status,@Subtotal,@Discount,@Total,N'Unpaid',@DueDate,SYSUTCDATETIME(),@CreatedByStaffUserId,@BranchId,N'Queued'); SELECT CONVERT(int,SCOPE_IDENTITY());", connection, transaction))
             {
                 AddOrderParameters(command, request, service.Category, material.MaterialName, status, amounts);
                 command.Parameters.Add("@TicketNumber", SqlDbType.NVarChar, 50).Value = ticketNumber;
                 command.Parameters.Add("@CreatedByStaffUserId", SqlDbType.Int).Value = actor.StaffUserId;
                 command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
-                var newId = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-                await InsertAuditAsync(connection, transaction, actor, "Print order created", "Ticket=" + ticketNumber + "; ClientId=" + request.ClientId.ToString(CultureInfo.InvariantCulture) + "; BranchId=" + branchId.ToString(CultureInfo.InvariantCulture), cancellationToken);
-                await transaction.CommitAsync(cancellationToken);
-                return (CreatedAtAction(nameof(GetOrders), new { }, new { success = true, orderId = newId, ticketNumber }), newId);
+                newId = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
             }
+            await MaterialStockLedger.ConsumeForOrderAsync(connection, transaction, newId, branchId, material.MaterialId, usage, ticketNumber, actor.Username, cancellationToken);
+            await InsertAuditAsync(connection, transaction, actor, "Print order created", "Ticket=" + ticketNumber + "; ClientId=" + request.ClientId.ToString(CultureInfo.InvariantCulture) + "; BranchId=" + branchId.ToString(CultureInfo.InvariantCulture), cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return (CreatedAtAction(nameof(GetOrders), new { }, new { success = true, orderId = newId, ticketNumber }), newId);
         }
         catch (InvalidOperationException exception)
         {
@@ -477,27 +480,11 @@ public sealed class PrintOrdersController : ControllerBase
         return value == null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.CurrentCulture);
     }
 
-    private async Task<bool> TrySendEmailAsync(string recipientEmail, string subject, string message, CancellationToken cancellationToken)
+    private static async Task<string> ReadBranchNameAsync(SqlConnection connection, int branchId, CancellationToken cancellationToken)
     {
-        var smtpUser = configuration["SmtpUser"];
-        var smtpPassword = configuration["SmtpPass"];
-        if (string.IsNullOrWhiteSpace(smtpUser) || string.IsNullOrWhiteSpace(smtpPassword)) return false;
-        var host = configuration["SmtpHost"];
-        if (string.IsNullOrWhiteSpace(host)) host = "smtp.gmail.com";
-        if (!int.TryParse(configuration["SmtpPort"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var port)) port = 587;
-        if (port < 1 || port > 65535) throw new InvalidOperationException("SmtpPort must be a valid TCP port number.");
-        try
-        {
-            using var mail = new MailMessage(new MailAddress(smtpUser.Trim()), new MailAddress(recipientEmail.Trim())) { Subject = subject, Body = message, IsBodyHtml = false };
-            using var client = new SmtpClient(host, port) { EnableSsl = true, DeliveryMethod = SmtpDeliveryMethod.Network, UseDefaultCredentials = false, Credentials = new NetworkCredential(smtpUser, smtpPassword) };
-            cancellationToken.ThrowIfCancellationRequested();
-            await client.SendMailAsync(mail, cancellationToken);
-            return true;
-        }
-        catch (SmtpException)
-        {
-            return false;
-        }
+        await using var command = new SqlCommand("SELECT BranchName FROM dbo.Branches WHERE BranchId=@BranchId", connection);
+        command.Parameters.Add("@BranchId", SqlDbType.Int).Value = branchId;
+        return Convert.ToString(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.CurrentCulture) ?? string.Empty;
     }
 
     private static async Task InsertAuditAsync(SqlConnection connection, SqlTransaction transaction, StaffActor actor, string action, string details, CancellationToken cancellationToken, string module = "Print Orders")

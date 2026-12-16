@@ -191,7 +191,7 @@ public class TenantCrmDbContext : DbContext
     {
         modelBuilder.Entity<TEntity>(entity =>
         {
-            entity.ToTable(tableName);
+            entity.ToTable(tableName, table => table.UseSqlOutputClause(false));
             entity.HasKey(keySelector);
             entity.Property<Guid>("SyncId").IsRequired();
             entity.HasIndex("SyncId").IsUnique();

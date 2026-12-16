@@ -53,7 +53,7 @@ FROM dbo.ClientTiers t OUTER APPLY(SELECT COUNT(1) ClientCount FROM dbo.Clients 
             }
             if (code.Length > 20) return BadRequest(new { error = "Tier code must be 20 characters or fewer." });
             var sql = request.Id == 0
-                ? "INSERT dbo.ClientTiers(TierCode,TierName,MinAnnualSpend,CreditTerms,CreditLimit,DiscountRate,PointsMultiplier,EligibleServices,IsActive) OUTPUT INSERTED.TierId VALUES(@Code,@Name,@Spend,N'Standard',0,@Discount,@Multiplier,@Services,@Active)"
+                ? "INSERT dbo.ClientTiers(TierCode,TierName,MinAnnualSpend,CreditTerms,CreditLimit,DiscountRate,PointsMultiplier,EligibleServices,IsActive) VALUES(@Code,@Name,@Spend,N'Standard',0,@Discount,@Multiplier,@Services,@Active); SELECT CONVERT(int,SCOPE_IDENTITY());"
                 : "UPDATE dbo.ClientTiers SET TierCode=@Code,TierName=@Name,MinAnnualSpend=@Spend,DiscountRate=@Discount,PointsMultiplier=@Multiplier,EligibleServices=@Services,IsActive=@Active WHERE TierId=@Id; SELECT CASE WHEN @@ROWCOUNT=1 THEN @Id ELSE NULL END";
             await using var command = new SqlCommand(sql, actor.Connection, transaction);
             command.Parameters.AddWithValue("@Code", code);

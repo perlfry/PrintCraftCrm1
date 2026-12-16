@@ -46,7 +46,7 @@ public sealed class AdminLoyaltyProgramController : AdminControllerBase
             await using var transaction = (SqlTransaction)await actor.Connection.BeginTransactionAsync(cancellationToken);
             await ExpireRewardsAsync(actor.Connection, transaction, cancellationToken);
             var sql = request.Id == 0
-                ? "INSERT dbo.LoyaltyTiers(TierCode,DiscountPercent,RequiredPoints,PointsEarnPer100,MinimumOrder,ValidityDays,StartDate,ExpiryDate,RetentionReason,IsActive) OUTPUT INSERTED.LoyaltyTierId VALUES(@Code,@Discount,@Points,1,@Minimum,@Validity,@Start,@Expiry,@Reason,@Active)"
+                ? "INSERT dbo.LoyaltyTiers(TierCode,DiscountPercent,RequiredPoints,PointsEarnPer100,MinimumOrder,ValidityDays,StartDate,ExpiryDate,RetentionReason,IsActive) VALUES(@Code,@Discount,@Points,1,@Minimum,@Validity,@Start,@Expiry,@Reason,@Active); SELECT CONVERT(int,SCOPE_IDENTITY());"
                 : "UPDATE dbo.LoyaltyTiers SET TierCode=@Code,DiscountPercent=@Discount,RequiredPoints=@Points,MinimumOrder=@Minimum,ValidityDays=@Validity,StartDate=@Start,ExpiryDate=@Expiry,RetentionReason=@Reason,IsActive=@Active WHERE LoyaltyTierId=@Id; SELECT CASE WHEN @@ROWCOUNT=1 THEN @Id ELSE NULL END";
             await using var command = new SqlCommand(sql, actor.Connection, transaction);
             command.Parameters.AddWithValue("@Code", Text(request, "TierCode").Trim().ToUpperInvariant());

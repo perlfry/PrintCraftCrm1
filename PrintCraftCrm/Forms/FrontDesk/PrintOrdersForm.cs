@@ -581,6 +581,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                     try
                     {
                         ApiPost<MutationResponse>("api/frontdesk/print-orders/" + selectedId.ToString(CultureInfo.InvariantCulture) + "/release", new { StaffUserId = GetUserInt("StaffUserId") });
+                        PrintCraftCrm.Forms.BranchManager.BranchManagerPageForm.NotifyPerformanceDataChanged();
                         LoadOrderQueue();
                         dialog.DialogResult = DialogResult.OK;
                         dialog.Close();
@@ -647,6 +648,12 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 create.Click += delegate
                 {
                     if (!create.Enabled) return;
+                    if (string.IsNullOrWhiteSpace(orderArtwork.Text))
+                    {
+                        MessageBox.Show(dialog, "Enter artwork notes before creating the print order.", "Artwork notes required", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        orderArtwork.Focus();
+                        return;
+                    }
                     if (MessageBox.Show(dialog, "Are you sure you want to create this print order?", "Confirm order", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                     if (!SaveOrder(false, dialog)) return;
                     MessageBox.Show(dialog, "The print order was created successfully.", "Order created", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -828,6 +835,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
                 }
                 selectedOrder = null;
                 selectedId = 0;
+                PrintCraftCrm.Forms.BranchManager.BranchManagerPageForm.NotifyPerformanceDataChanged();
                 LoadOrderQueue();
                 return true;
             }
@@ -846,6 +854,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
             try
             {
                 ApiPut<MutationResponse>("api/frontdesk/print-orders/" + orderId.ToString(CultureInfo.InvariantCulture) + "/archive", new ArchiveRequest { Archived = archived, StaffUserId = staffUserId });
+                PrintCraftCrm.Forms.BranchManager.BranchManagerPageForm.NotifyPerformanceDataChanged();
                 selectedOrder = null;
                 selectedId = 0;
                 LoadOrderQueue();
@@ -1045,8 +1054,7 @@ namespace PrintCraftCrm.Forms.FrontDesk
         {
             if (createOrderButton == null || createOrderButton.IsDisposed) return;
             var dimensionsValid = !IsCurrentServiceDimensionBased() || (orderWidth != null && orderHeight != null && orderWidth.Value > 0m && orderHeight.Value > 0m);
-            var artworkReady = orderArtwork != null && !string.IsNullOrWhiteSpace(orderArtwork.Text);
-            createOrderButton.Enabled = orderPreviewReady && !orderMaterialOutOfStock && ComboInt(orderClient) > 0 && ComboInt(orderService) > 0 && ComboInt(orderMaterial) > 0 && dimensionsValid && artworkReady;
+            createOrderButton.Enabled = orderPreviewReady && !orderMaterialOutOfStock && ComboInt(orderClient) > 0 && ComboInt(orderService) > 0 && ComboInt(orderMaterial) > 0 && dimensionsValid;
         }
 
         private DataRow SelectedServiceRow()
